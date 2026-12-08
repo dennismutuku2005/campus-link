@@ -6,28 +6,21 @@ The application runs directly with Node.js. **Docker is not required.** The prod
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  Staff[Authorized staff] -->|browser :3000| UI[Next.js frontend]
-  UI -->|same-origin HTTP/JSON| M[Middleware :8080]
-  M -->|health-aware HTTP/JSON| A[Campus A API :5001]
-  M -->|health-aware HTTP/JSON| B[Campus B API :5002]
-  M -->|health-aware HTTP/JSON| C[Campus C API :5003]
+```text
+STAFF WORKSPACE
+  Browser and Next.js frontend                 port 3000
+  Middleware gateway and replication worker    port 8080
 
-  A -->|local transaction + outbox| DBA[(campuslink_campus_a)]
-  B -->|local transaction + outbox| DBB[(campuslink_campus_b)]
-  C -->|local transaction + outbox| DBC[(campuslink_campus_c)]
-  M -->|node health and coordinator state| DBM[(campuslink_middleware)]
-  M -.->|poll outbox; retry events| A
-  M -.->|replicate; acknowledge| B
-  M -.->|replicate; acknowledge| C
+CAMPUS SERVICES
+  Campus A API    port 5001    database: campuslink_campus_a
+  Campus B API    port 5002    database: campuslink_campus_b
+  Campus C API    port 5003    database: campuslink_campus_c
+  Middleware DB               database: campuslink_middleware
 
-  subgraph Atlas[One MongoDB Atlas cluster]
-    DBA
-    DBB
-    DBC
-    DBM
-  end
+DATA PLATFORM
+  One MongoDB Atlas cluster contains all four logical databases.
+  Each campus API accesses its own campus database.
+  Middleware stores node health and coordinates event delivery.
 ```
 
 | Process | Default port | Database | Responsibility |
@@ -51,6 +44,8 @@ These are separate processes and logical databases within **one Atlas cluster**,
 Each event carries a record snapshot, a per-campus version vector, and per-field logical timestamps. This allows different-field updates made concurrently at two campuses to merge. If the same field changes concurrently with equal logical time, the campus ID provides a deterministic tie-break. Local optimistic version checks reject stale edits on the campus receiving the request. This is **eventual consistency**, not a cross-campus atomic transaction; the dashboard shows pending event counts.
 
 Student and lecturer email uniqueness is enforced within each campus database. Two disconnected campuses can temporarily accept the same email for different record IDs; the destination then rejects that event and keeps it pending for operator resolution. Review this limitation before using real records.
+
+Records can also be soft-deleted with a version-checked `DELETE` request. The campus commits a tombstone and its outbox event together; peers hide the record after receiving the event. Tombstones prevent delayed updates from resurrecting deleted records and keep the record ID reserved.
 
 ## Requirements
 
@@ -165,6 +160,7 @@ The browser accesses middleware through the Next.js same-origin proxy:
 | `GET` | `/api/{resource}/{id}` | Read one record |
 | `POST` | `/api/{resource}` | Locally commit and queue a new record |
 | `PUT` | `/api/{resource}/{id}` | Locally commit and queue an update with `expectedVersion` |
+| `DELETE` | `/api/{resource}/{id}` | Soft-delete with `expectedVersion` and replicate a tombstone |
 
 Run backend tests and the frontend production build:
 

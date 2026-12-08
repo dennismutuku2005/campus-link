@@ -21,20 +21,21 @@
 
 ## Diagram to present
 
-```mermaid
-flowchart LR
-  Staff[Staff] -->|browser :3000| UI[Next.js]
-  UI -->|HTTP/JSON| M[Middleware :8080]
-  M --> A[Campus A API :5001]
-  M --> B[Campus B API :5002]
-  M --> C[Campus C API :5003]
-  A -->|local write + outbox| DBA[(campuslink_campus_a)]
-  B -->|local write + outbox| DBB[(campuslink_campus_b)]
-  C -->|local write + outbox| DBC[(campuslink_campus_c)]
-  M --> DBM[(campuslink_middleware)]
-  M -.->|poll, retry, acknowledge| A
-  M -.->|deliver event| B
-  M -.->|deliver event| C
+```text
+PRESENTATION
+  Staff browser and Next.js frontend                   port 3000
+  Middleware gateway and replication worker            port 8080
+
+CAMPUS SERVICES
+  Campus A API  port 5001  database campuslink_campus_a
+  Campus B API  port 5002  database campuslink_campus_b
+  Campus C API  port 5003  database campuslink_campus_c
+  Middleware DB             database campuslink_middleware
+
+REPLICATION
+  Each campus stores local changes and a durable outbox.
+  Middleware retries delivery to peer campus APIs.
+  Each receiving campus deduplicates events in its inbox.
 ```
 
 All four named databases are logical databases in the same Atlas cluster. Atlas member replication is not the same as CampusLink's asynchronous campus-to-campus event replication.
@@ -52,7 +53,7 @@ All four named databases are logical databases in the same Atlas cluster. Atlas 
 
 1. Sign in with an administrator, registrar, or examinations-officer test account.
 2. Show the student, course, lecturer, and result directories.
-3. Create or edit a fictional record. Explain that success means a majority-acknowledged local commit plus a durable outbox event—not that all remote copies have already committed.
+3. Create or edit a fictional record. Explain that success means a majority-acknowledged local commit plus a durable outbox event—not that all remote copies have already committed. Optionally soft-delete a test record and show that its tombstone replicates while the record disappears from active lists.
 4. Show the campus replication panel. Pending counts should clear after middleware delivers and acknowledges the event. In Atlas Data Explorer, compare the campus record copies and inspect the outbox/inbox collections.
 5. Explain the concurrent-edit strategy: stale writes at one node receive `409`; independent campus changes are merged by field; same-field concurrent changes use a stable campus-ID tie-break. Mention that human review is still appropriate for important conflicts.
 6. Stop Campus C's API with **Ctrl+C**. Show that it is offline while the other APIs remain available.

@@ -11,6 +11,14 @@ const scrypt = promisify(scryptCallback);
 const cookieName = "campuslink_session";
 const sessionLifetimeMs = 8 * 60 * 60 * 1000;
 
+export function canWrite(user, resource) {
+  if (!user) return false;
+  if (user.role === "admin") return true;
+  if (user.role === "registrar") return resource !== "results";
+  if (user.role === "exams") return resource === "results";
+  return false;
+}
+
 function publicUser(account) {
   return {
     email: account.email,

@@ -38,7 +38,7 @@ Campus ownership is represented by each record's `campus` field. The current sys
 |---|---|
 | F1 | Authenticate configured staff accounts and maintain a signed browser session. |
 | F2 | Enforce administrator, registrar, and examinations-officer write scopes in middleware. |
-| F3 | List, search, create, and update students, courses, lecturers, and examination results. |
+| F3 | List, search, create, update, and soft-delete students, courses, lecturers, and examination results. |
 | F4 | Commit each write to the receiving campus's local database and durable outbox in one transaction. |
 | F5 | Deliver outbox events to peer campus APIs and retry failed deliveries after recovery. |
 | F6 | Make replication delivery idempotent so retries do not apply the same event twice. |
@@ -63,28 +63,24 @@ Response-time, throughput, uptime, and recovery targets are not claimed as achie
 
 CampusLink is a **multi-tier client–server system** with a middleware-coordinated replication layer. Browser clients never access MongoDB. Middleware owns browser authentication, authorization, routing, health monitoring, and the asynchronous replication loop. Campus APIs own their local academic data and the associated outbox/inbox.
 
-```mermaid
-flowchart LR
-  Staff[Authorized staff] -->|browser :3000| Web[Next.js frontend]
-  Web -->|same-origin HTTP/JSON| M[Middleware :8080]
-  M -->|health-aware HTTP/JSON| A[Campus A API :5001]
-  M -->|health-aware HTTP/JSON| B[Campus B API :5002]
-  M -->|health-aware HTTP/JSON| C[Campus C API :5003]
+```text
+PRESENTATION TIER
+  Staff browser and Next.js frontend                   port 3000
+  Browser requests are proxied through middleware.
 
-  A -->|local transaction| DBA[(campuslink_campus_a)]
-  B -->|local transaction| DBB[(campuslink_campus_b)]
-  C -->|local transaction| DBC[(campuslink_campus_c)]
-  M -->|health state| DBM[(campuslink_middleware)]
-  M -.->|poll durable outboxes| A
-  M -.->|replicate and acknowledge| B
-  M -.->|replicate and acknowledge| C
+COORDINATION TIER
+  Middleware gateway, health checks, and replication   port 8080
+  Coordinator database: campuslink_middleware
 
-  subgraph Atlas[One MongoDB Atlas cluster]
-    DBA
-    DBB
-    DBC
-    DBM
-  end
+CAMPUS DATA TIER
+  Campus A API  port 5001  local database campuslink_campus_a
+  Campus B API  port 5002  local database campuslink_campus_b
+  Campus C API  port 5003  local database campuslink_campus_c
+
+DATA PLATFORM
+  One MongoDB Atlas cluster hosts the four logical databases.
+  Each campus API writes to its own campus database.
+  Middleware coordinates durable event delivery between campus APIs.
 ```
 
 | Process | Demonstration port | Local database |
@@ -101,10 +97,10 @@ All four names are logical databases in the **same Atlas cluster**. Atlas's phys
 
 | Link | Mechanism | Purpose |
 |---|---|---|
-| Browser → Next.js | Same-origin web requests | UI and session-aware requests |
-| Next.js → middleware | HTTP/JSON | Server-side application API and protection of backend secrets |
-| Middleware → campus API | Authenticated HTTP/JSON with internal bearer key | Health probes, user requests, outbox polling, event delivery, and acknowledgements |
-| Campus API → local Atlas database | MongoDB Node.js driver over TLS | Local read, write, and transaction |
+| Browser to Next.js | Same-origin web requests | UI and session-aware requests |
+| Next.js to middleware | HTTP/JSON | Server-side application API and protection of backend secrets |
+| Middleware to campus API | Authenticated HTTP/JSON with internal bearer key | Health probes, user requests, outbox polling, event delivery, and acknowledgements |
+| Campus API to local Atlas database | MongoDB Node.js driver over TLS | Local read, write, and transaction |
 | Atlas members | Atlas-managed replica-set protocol | Database-member replication and elections |
 
 The middleware polls each configured campus outbox, forwards each pending event to the named peers, then acknowledges successful delivery at the source. Delivery is at-least-once: the middleware may retry after a timeout or crash. Destination inbox records make event processing idempotent. The campus APIs do not call one another directly.
@@ -126,30 +122,16 @@ Each campus database contains `students`, `courses`, `lecturers`, `results`, `_r
 
 ## A record change from commit to convergence
 
-```mermaid
-sequenceDiagram
-  actor Staff
-  participant M as Middleware
-  participant A as Origin campus API
-  participant DB_A as Origin Atlas database
-  participant B as Peer campus API
-  participant DB_B as Peer Atlas database
-
-  Staff->>M: Authenticated write + expectedVersion
-  M->>M: Check role and validate fields
-  M->>A: Forward request
-  A->>DB_A: Transaction: update record + insert outbox event
-  DB_A-->>A: Majority-acknowledged local commit
-  A-->>M: Local success; replication pending
-  M-->>Staff: Return committed record
-  M->>A: Poll durable outbox
-  A-->>M: Event with snapshot, vector, and field stamps
-  M->>B: POST event over authenticated HTTP
-  B->>DB_B: Transaction: merge record + insert inbox event ID
-  DB_B-->>B: Event applied (or already applied)
-  B-->>M: Acknowledge event ID
-  M->>A: Mark destination delivered in outbox
-```
+| Stage | Operation |
+|---:|---|
+| 1 | Staff submits an authenticated change and expected record version. |
+| 2 | Middleware checks the user's role and validates the fields. |
+| 3 | Middleware selects a healthy campus API and forwards the request. |
+| 4 | That campus commits the record and event to its local database in one majority-acknowledged transaction. |
+| 5 | The user receives local success while remote replication remains pending. |
+| 6 | Middleware polls the source outbox and sends the event to peer campus APIs. |
+| 7 | Each peer merges the event and stores its event ID in a local inbox transaction. |
+| 8 | Middleware acknowledges successful destinations at the source outbox; failed destinations remain queued for retry. |
 
 The outbox and academic record are stored in the same local transaction. A successful response means that the local write and replication obligation were committed with majority write concern; it does **not** claim all campus databases have already converged. The response includes a local acknowledgement and pending replication status. The dashboard reports queue depth and campus state.
 
@@ -164,22 +146,18 @@ Two campuses may be temporarily disconnected and both accept edits to the same r
 3. If both events changed the same field at equal logical time, the lexically greater stable campus ID wins. This deterministic tie-break ensures replicas converge, but it does not replace human review for business-critical disagreements.
 4. An event that violates a destination's unique email constraint is not acknowledged. It remains pending and is logged for operator resolution; the application does not silently discard it.
 
+Deletes require the client's expected record version. A successful delete marks the record as a tombstone in the same local transaction as its outbox event. Campus APIs omit tombstones from normal reads and lists; replicas preserve the marker when merging events, so delayed older snapshots cannot resurrect a deleted record. The identifier and any unique email remain reserved; restoration and reuse are not supported by this release.
+
 This design intentionally trades immediate cross-campus consistency for local write availability during a peer outage. Reads are served by a healthy campus replica and can be stale until its queue catches up.
 
 ## Failure handling and recovery
 
-```mermaid
-flowchart LR
-  User[Staff] --> M[Middleware]
-  M -->|healthy| A[Campus A API + local DB]
-  M -->|healthy| B[Campus B API + local DB]
-  M -.->|offline; queued events wait| C[Campus C API stopped]
-  A -->|durable outbox| QA[(Campus A outbox)]
-  B -->|durable outbox| QB[(Campus B outbox)]
-  M -->|poll, retry, acknowledge| QA
-  M -->|poll, retry, acknowledge| QB
-  C -.->|replay on restart| QC[(Campus C inbox)]
-```
+| Site | State during Campus C outage |
+|---|---|
+| Middleware | Routes user requests through the healthy campus APIs and retries queued deliveries. |
+| Campus A and Campus B | Continue local reads/writes; their outboxes retain events awaiting Campus C. |
+| Campus C API | Offline and excluded from routing. |
+| Campus C database | Retains previously committed data and its inbox. The API resumes event processing after restart. |
 
 | Failure | Expected behavior |
 |---|---|

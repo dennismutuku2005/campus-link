@@ -249,6 +249,25 @@ test("middleware authenticates users and asynchronously replicates campus-local 
     assert.deepEqual(campusRecords[0], campusRecords[1]);
     assert.deepEqual(campusRecords[1], campusRecords[2]);
 
+    const deleteResponse = await fetch(`${gatewayUrl}/api/students/${original.id}`, {
+      method: "DELETE",
+      headers,
+      body: JSON.stringify({ expectedVersion: campusRecords[0].version })
+    });
+    assert.equal(deleteResponse.status, 200);
+    assert.equal((await deleteResponse.json()).record.deleted, true);
+    await waitFor(
+      async () => (await fetch(`${gatewayUrl}/health`)).json(),
+      (health) => health.replicationStatus?.pendingEvents === 0,
+      children
+    );
+    for (const port of nodePorts) {
+      const deletedRead = await fetch(`http://127.0.0.1:${port}/internal/records/students/${original.id}`, {
+        headers: { authorization: `Bearer ${internalKey}` }
+      });
+      assert.equal(deletedRead.status, 404);
+    }
+
     const signOut = await fetch(`${gatewayUrl}/auth/logout`, { method: "POST", headers });
     assert.equal(signOut.status, 200);
     const expiredSession = await fetch(`${gatewayUrl}/auth/me`, { headers });

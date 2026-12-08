@@ -95,6 +95,8 @@ tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:#fcfdfc}
 .grade-pill{padding:4px 7px;border-radius:5px;background:#f0f4fc;color:#5975a7;font-weight:600}
 .version-pill{font-size:9px;color:#768a7e;background:#f1f6f2;border-radius:4px;padding:4px 6px}
 .edit-button{border:0;background:transparent;color:#728c7b;font-size:9px;padding:5px 7px}.edit-button:hover{color:var(--green);text-decoration:underline}
+.record-actions{display:flex;align-items:center;gap:4px}
+.delete-button{display:inline-flex;align-items:center;gap:4px;border:0;border-radius:5px;background:transparent;color:#a15e58;font-size:9px;padding:5px 7px}.delete-button:hover:not(:disabled){background:#fff1ef;color:#a33f36}.delete-button:disabled{opacity:.55;cursor:wait}
 .empty-cell{text-align:center;height:90px;color:#89958f}
 .table-footer{height:37px;background:#fff;border-top:1px solid #eff2f0;display:flex;align-items:center;justify-content:space-between;padding:0 15px;color:#99a39e;font-size:9px}
 .table-footer strong{color:#65736b;font-weight:600}.table-footer>span:last-child{display:flex;align-items:center;gap:6px}.footer-live{width:5px;height:5px}

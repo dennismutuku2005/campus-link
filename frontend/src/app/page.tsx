@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Trash2,
   Users,
   X
 } from "lucide-react";
@@ -185,6 +186,7 @@ export default function Home() {
   const [notice, setNotice] = useState("");
   const [editing, setEditing] = useState<RecordRow | null>(null);
   const [creating, setCreating] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState("");
 
@@ -341,6 +343,33 @@ export default function Home() {
       setFormError(reason instanceof Error ? reason.message : "Could not save this record.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function deleteRecord(record: RecordRow) {
+    const displayName = String(record.name || record.id);
+    const confirmed = window.confirm(
+      `Delete ${displayName}? It will be hidden from campus lists. A deletion marker will replicate to the other campuses and keep this record ID reserved.`
+    );
+    if (!confirmed) return;
+
+    setDeletingId(record.id);
+    setError("");
+    try {
+      await request<{ acknowledged: boolean; writeConcern: string }>(
+        `/api/${resource}/${encodeURIComponent(record.id)}`,
+        {
+          method: "DELETE",
+          body: JSON.stringify({ expectedVersion: record.version })
+        }
+      );
+      setNotice(`${currentConfig.singular[0].toUpperCase()}${currentConfig.singular.slice(1)} deleted locally and queued for replication to other campuses.`);
+      window.setTimeout(() => setNotice(""), 4500);
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not delete this record.");
+    } finally {
+      setDeletingId(null);
     }
   }
 
@@ -574,7 +603,7 @@ export default function Home() {
 
           <section className="records-panel">
             <div className="records-header">
-              <div><h2>{currentConfig.title} directory</h2><p>{filteredRecords.length} {filteredRecords.length === 1 ? currentConfig.singular : currentConfig.title.toLowerCase()} found across the distributed network</p></div>
+              <div><h2>{currentConfig.title} directory</h2><p>{filteredRecords.length} {filteredRecords.length === 1 ? currentConfig.singular : currentConfig.title.toLowerCase()} found in the current campus replica</p></div>
               <div className="table-actions">
                 <label className="search-box">
                   <Search size={15} />
@@ -609,7 +638,22 @@ export default function Home() {
                         </td>
                       ))}
                       <td><span className="version-pill">v{record.version}</span></td>
-                      {canEdit && <td><button className="edit-button" onClick={() => openEdit(record)}>Edit</button></td>}
+                      {canEdit && (
+                        <td>
+                          <div className="record-actions">
+                            <button className="edit-button" onClick={() => openEdit(record)}>Edit</button>
+                            <button
+                              className="delete-button"
+                              onClick={() => void deleteRecord(record)}
+                              disabled={deletingId === record.id}
+                              aria-label={`Delete ${record.name || record.id}`}
+                            >
+                              <Trash2 size={12} />
+                              {deletingId === record.id ? "Deleting" : "Delete"}
+                            </button>
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   ))}
                   {!filteredRecords.length && (

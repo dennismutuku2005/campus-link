@@ -4,8 +4,11 @@ import { createStore } from "../src/store.mjs";
 
 function matches(document, filter) {
   return Object.entries(filter).every(([key, expected]) => {
-    if (key === "pendingTargets" && expected && typeof expected === "object" && "$ne" in expected) {
-      return document.pendingTargets?.length > 0;
+    if (expected && typeof expected === "object" && "$ne" in expected) {
+      if (key === "pendingTargets" && Array.isArray(document.pendingTargets) && Array.isArray(expected.$ne)) {
+        return JSON.stringify(document.pendingTargets) !== JSON.stringify(expected.$ne);
+      }
+      return document[key] !== expected.$ne;
     }
     if (key === "pendingTargets" && typeof expected === "string") {
       return document.pendingTargets?.includes(expected);
@@ -264,6 +267,103 @@ test("local optimistic versions reject stale writes and missing records", async 
   assert.notEqual(created.record.updatedAt, "client-controlled");
   assert.equal(stale.status, 409);
   assert.equal(missing.status, 404);
+});
+
+test("all four resource types support create, read, update, and replicated soft delete", async () => {
+  const client = createMemoryClient();
+  const source = await storeFor(client, "campus-a");
+  const target = await storeFor(client, "campus-b");
+  const fixtures = {
+    students: {
+      id: "STU-CRUD",
+      fields: { name: "Student", email: "crud.student@example.edu", program: "Computing", campus: "Campus A", year: 2 },
+      update: { program: "Data Science" },
+      updatedField: "program"
+    },
+    courses: {
+      id: "COURSE-CRUD",
+      fields: { name: "Distributed Systems", department: "Computing", credits: 3, campus: "Campus A" },
+      update: { credits: 4 },
+      updatedField: "credits"
+    },
+    lecturers: {
+      id: "LEC-CRUD",
+      fields: { name: "Lecturer", email: "crud.lecturer@example.edu", department: "Computing", campus: "Campus A" },
+      update: { department: "Science" },
+      updatedField: "department"
+    },
+    results: {
+      id: "RESULT-CRUD",
+      fields: { studentId: "STU-CRUD", courseId: "COURSE-CRUD", grade: "B", semester: "2026-S1", campus: "Campus A" },
+      update: { grade: "A" },
+      updatedField: "grade"
+    }
+  };
+
+  for (const [resource, fixture] of Object.entries(fixtures)) {
+    const created = await source.applyRecord(resource, { id: fixture.id, ...fixture.fields }, null);
+    assert.equal(created.ok, true, `${resource} should be created`);
+    const creationEvent = (await source.listPendingEvents(100)).find((event) => event.eventId === created.eventId);
+    await target.applyReplicatedEvent(creationEvent);
+    assert.equal((await target.getRecord(resource, fixture.id)).id, fixture.id);
+    await source.acknowledgeDelivery(created.eventId, "campus-b");
+
+    const updated = await source.applyRecord(
+      resource,
+      { id: fixture.id, ...fixture.update },
+      created.record.version
+    );
+    assert.equal(updated.ok, true, `${resource} should be updated`);
+    const updateEvent = (await source.listPendingEvents(100)).find((event) => event.eventId === updated.eventId);
+    await target.applyReplicatedEvent(updateEvent);
+    assert.equal((await target.getRecord(resource, fixture.id))[fixture.updatedField], fixture.update[fixture.updatedField]);
+    await source.acknowledgeDelivery(updated.eventId, "campus-b");
+
+    const staleDelete = await source.deleteRecord(resource, fixture.id, created.record.version);
+    assert.equal(staleDelete.status, 409);
+    assert.equal((await source.getRecord(resource, fixture.id)).version, updated.record.version);
+
+    const deleted = await source.deleteRecord(resource, fixture.id, updated.record.version);
+    assert.equal(deleted.ok, true, `${resource} should be soft-deleted`);
+    const deletionEvent = (await source.listPendingEvents(100)).find((event) => event.eventId === deleted.eventId);
+    await target.applyReplicatedEvent(deletionEvent);
+    await source.acknowledgeDelivery(deleted.eventId, "campus-b");
+
+    assert.equal(await source.getRecord(resource, fixture.id), null);
+    assert.equal(await target.getRecord(resource, fixture.id), null);
+    assert.equal(await source.countRecords(resource), 0);
+    assert.deepEqual(await source.getRecords(resource), []);
+    assert.equal((await source.deleteRecord(resource, fixture.id, deleted.record.version)).status, 404);
+    assert.equal((await source.applyRecord(resource, { id: fixture.id, ...fixture.fields }, null)).status, 409);
+  }
+});
+
+test("a delayed older event cannot resurrect a replicated tombstone", async () => {
+  const client = createMemoryClient();
+  const source = await storeFor(client, "campus-a");
+  const target = await storeFor(client, "campus-b");
+  const created = await source.applyRecord("students", {
+    id: "STU-TOMBSTONE",
+    name: "Tombstoned Student",
+    email: "tombstone@example.edu",
+    campus: "Campus A"
+  }, null);
+  const updated = await source.applyRecord("students", {
+    id: "STU-TOMBSTONE",
+    name: "Updated Before Delete"
+  }, created.record.version);
+  const deleted = await source.deleteRecord("students", "STU-TOMBSTONE", updated.record.version);
+  const events = await source.listPendingEvents(10);
+  const creationEvent = events.find((event) => event.eventId === created.eventId);
+  const updateEvent = events.find((event) => event.eventId === updated.eventId);
+  const deletionEvent = events.find((event) => event.eventId === deleted.eventId);
+
+  await target.applyReplicatedEvent(deletionEvent);
+  await target.applyReplicatedEvent(updateEvent);
+  await target.applyReplicatedEvent(creationEvent);
+
+  assert.equal(await target.getRecord("students", "STU-TOMBSTONE"), null);
+  assert.equal(await target.countRecords("students"), 0);
 });
 
 test("replication rejects conflicting unique email values without acknowledging the event", async () => {

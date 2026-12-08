@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAuthenticator } from "../src/auth.mjs";
+import { canWrite, createAuthenticator } from "../src/auth.mjs";
 
 const configuration = {
   SESSION_SECRET: "auth-test-session-secret-with-more-than-thirty-two-characters",
@@ -45,4 +45,16 @@ test("authentication rejects short signing keys and weak configured passwords", 
     createAuthenticator({ ...configuration, SIS_ADMIN_PASSWORD: "short" }),
     /passwords must contain at least 12 characters/
   );
+});
+
+test("write permissions match each staff role across all academic resources", () => {
+  const resources = ["students", "courses", "lecturers", "results"];
+  const administrator = { role: "admin" };
+  const registrar = { role: "registrar" };
+  const examinationsOfficer = { role: "exams" };
+
+  assert.deepEqual(resources.map((resource) => canWrite(administrator, resource)), [true, true, true, true]);
+  assert.deepEqual(resources.map((resource) => canWrite(registrar, resource)), [true, true, true, false]);
+  assert.deepEqual(resources.map((resource) => canWrite(examinationsOfficer, resource)), [false, false, false, true]);
+  assert.equal(canWrite(null, "students"), false);
 });

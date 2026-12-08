@@ -4,7 +4,7 @@ import { MongoClient } from "mongodb";
 import { createStore } from "./store.mjs";
 import { createCoordinatorStore } from "./coordinator.mjs";
 import { resources, resourceFields } from "./seed.mjs";
-import { createAuthenticator } from "./auth.mjs";
+import { canWrite, createAuthenticator } from "./auth.mjs";
 
 const port = Number(process.env.PORT || 8080);
 const role = process.env.ROLE || "gateway";
@@ -359,14 +359,18 @@ async function handleCampus(request, response, pathname, method) {
     const result = await store.applyRecord(resource, { id, ...fields }, body.expectedVersion);
     return json(response, result.ok ? 200 : result.status, result);
   }
+  if (method === "DELETE") {
+    const body = await readBody(request);
+    if (!id || body.id !== id) {
+      return json(response, 400, { error: "The record ID does not match the request path." });
+    }
+    if (!Number.isInteger(body.expectedVersion) || body.expectedVersion < 1) {
+      return json(response, 400, { error: "expectedVersion is required for deletion." });
+    }
+    const result = await store.deleteRecord(resource, id, body.expectedVersion);
+    return json(response, result.ok ? 200 : result.status, result);
+  }
   return json(response, 405, { error: "Method not allowed." });
-}
-
-function canWrite(user, resource) {
-  if (user.role === "admin") return true;
-  if (user.role === "registrar") return resource !== "results";
-  if (user.role === "exams") return resource === "results";
-  return false;
 }
 
 function pickRecordFields(resource, body) {
@@ -463,7 +467,7 @@ async function handleGateway(request, response, pathname, method) {
   const resource = decodeURIComponent(match[1]);
   const id = match[2] ? decodeURIComponent(match[2]) : null;
   if (!resources.includes(resource)) return json(response, 404, { error: "Unknown resource." });
-  if ((method === "POST" || method === "PUT") && !canWrite(user, resource)) {
+  if ((method === "POST" || method === "PUT" || method === "DELETE") && !canWrite(user, resource)) {
     return json(response, 403, { error: "Your account cannot edit this resource." });
   }
 
@@ -502,6 +506,20 @@ async function handleGateway(request, response, pathname, method) {
     const result = await dispatchToCampus(`/internal/records/${resource}/${encodeURIComponent(id)}`, {
       method: "PUT",
       body: JSON.stringify({ id, expectedVersion: body.expectedVersion, ...fields })
+    });
+    return json(response, result.status, {
+      ...result.body,
+      ...(result.status === 200 ? { acknowledged: true, writeConcern: "majority-local" } : {})
+    });
+  }
+  if (method === "DELETE" && id) {
+    const body = await readBody(request);
+    if (!Number.isInteger(body.expectedVersion) || body.expectedVersion < 1) {
+      return json(response, 400, { error: "expectedVersion is required for deletion." });
+    }
+    const result = await dispatchToCampus(`/internal/records/${resource}/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      body: JSON.stringify({ id, expectedVersion: body.expectedVersion })
     });
     return json(response, result.status, {
       ...result.body,

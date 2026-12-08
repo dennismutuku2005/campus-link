@@ -13,7 +13,7 @@ class RecordVersionConflict extends Error {}
 
 function serialize(document) {
   if (!document) return null;
-  const { _id, _fieldStamps, _versionVector, _lamport, _recordStamp, ...record } = document;
+  const { _id, _fieldStamps, _versionVector, _lamport, _recordStamp, _deletedStamp, ...record } = document;
   return { ...record, id: record.id || String(_id) };
 }
 
@@ -120,7 +120,7 @@ export async function createStore(client, {
   async function getRecords(resource) {
     const collection = collections[resource];
     if (!collection) return null;
-    const documents = await collection.find({}, {
+    const documents = await collection.find({ deleted: { $ne: true } }, {
       readConcern: { level: "majority" }
     }).sort({ id: 1 }).toArray();
     return documents.map(serialize);
@@ -129,16 +129,20 @@ export async function createStore(client, {
   async function getRecord(resource, id) {
     const collection = collections[resource];
     if (!collection) return null;
-    return serialize(await collection.findOne(
+    const document = await collection.findOne(
       { _id: id },
       { readConcern: { level: "majority" } }
-    ));
+    );
+    return document?.deleted === true ? null : serialize(document);
   }
 
   async function countRecords(resource) {
     const collection = collections[resource];
     if (!collection) return null;
-    return collection.countDocuments({}, { readConcern: { level: "majority" } });
+    return collection.countDocuments(
+      { deleted: { $ne: true } },
+      { readConcern: { level: "majority" } }
+    );
   }
 
   async function applyRecord(resource, input, expectedVersion) {
@@ -166,6 +170,9 @@ export async function createStore(client, {
           throw Object.assign(new Error("Duplicate record ID."), { code: 11000 });
         }
         if (expectedVersion !== null && !existing) {
+          throw Object.assign(new Error("Record not found."), { code: "RECORD_NOT_FOUND" });
+        }
+        if (existing?.deleted === true) {
           throw Object.assign(new Error("Record not found."), { code: "RECORD_NOT_FOUND" });
         }
         if (expectedVersion !== null && existing.version !== expectedVersion) {
@@ -244,6 +251,85 @@ export async function createStore(client, {
     }
   }
 
+  async function deleteRecord(resource, id, expectedVersion) {
+    if (!collections[resource] || typeof id !== "string" || !id.trim() ||
+        id.trim().length > 100 || !Number.isInteger(expectedVersion) || expectedVersion < 1) {
+      return { ok: false, status: 400, error: "A valid resource, record ID, and expected version are required." };
+    }
+
+    const recordId = id.trim();
+    const eventId = randomUUID();
+    const deletedAt = new Date().toISOString();
+    try {
+      const committed = await withTransaction(client, async (session) => {
+        const collection = collections[resource];
+        const existing = await collection.findOne({ _id: recordId }, { session });
+        if (!existing || existing.deleted === true) {
+          throw Object.assign(new Error("Record not found."), { code: "RECORD_NOT_FOUND" });
+        }
+        if (existing.version !== expectedVersion) {
+          throw new RecordVersionConflict("Record version changed on this campus.");
+        }
+
+        const versionVector = storedVersionVector(existing, siteIds);
+        versionVector[siteId] += 1;
+        const stamp = { clock: (existing._lamport || 0) + 1, siteId };
+        const record = {
+          ...existing,
+          version: recordVersion(versionVector),
+          updatedAt: deletedAt,
+          deleted: true,
+          deletedAt,
+          _versionVector: versionVector,
+          _lamport: stamp.clock,
+          _recordStamp: stamp,
+          _deletedStamp: stamp
+        };
+        const result = await collection.replaceOne(
+          { _id: recordId, version: expectedVersion },
+          record,
+          { session }
+        );
+        if (result.matchedCount !== 1) {
+          throw new RecordVersionConflict("Record version changed on this campus.");
+        }
+        await outbox.insertOne({
+          _id: eventId,
+          eventId,
+          sourceSite: siteId,
+          resource,
+          recordId,
+          record,
+          pendingTargets: peerSiteIds,
+          createdAt: deletedAt
+        }, { session });
+        return record;
+      });
+
+      return {
+        ok: true,
+        record: serialize(committed),
+        eventId,
+        replicationStatus: peerSiteIds.length ? "pending" : "complete"
+      };
+    } catch (error) {
+      if (error instanceof RecordVersionConflict) {
+        const current = await getRecord(resource, recordId);
+        if (!current) return { ok: false, status: 404, error: "Record not found." };
+        return {
+          ok: false,
+          status: 409,
+          error: "This campus has a newer record version. Refresh before retrying.",
+          currentVersion: current.version
+        };
+      }
+      if (error.code === "RECORD_NOT_FOUND") {
+        return { ok: false, status: 404, error: "Record not found." };
+      }
+      throw error;
+    }
+  }
+
   async function listPendingEvents(limit = 50) {
     const safeLimit = Number.isInteger(limit) ? Math.min(Math.max(limit, 1), 200) : 50;
     return outbox.find({ pendingTargets: { $ne: [] } })
@@ -295,7 +381,8 @@ export async function createStore(client, {
     if (!vectorIsValid || incoming._versionVector[event.sourceSite] < 1 ||
         recordVersion(incoming._versionVector) !== incoming.version ||
         !Number.isSafeInteger(incoming._lamport) || incoming._lamport < 1 ||
-        !validStamp(incoming._recordStamp, siteIds) || !stampsAreValid) {
+        !validStamp(incoming._recordStamp, siteIds) || !stampsAreValid ||
+        (incoming.deleted === true && !validStamp(incoming._deletedStamp, siteIds))) {
       return { ok: false, status: 400, error: "Invalid replication metadata." };
     }
     const incomingVector = normalizeVersionVector(incoming._versionVector, siteIds);
@@ -330,6 +417,18 @@ export async function createStore(client, {
           }
         }
         merged._fieldStamps = fieldStamps;
+        if (current?.deleted === true || incoming.deleted === true) {
+          const currentDeletionStamp = current?.deleted === true ? current._deletedStamp : null;
+          if (incoming.deleted === true &&
+              (!currentDeletionStamp || compareStamp(incoming._deletedStamp, currentDeletionStamp) > 0)) {
+            merged.deletedAt = incoming.deletedAt;
+            merged._deletedStamp = incoming._deletedStamp;
+          } else {
+            merged.deletedAt = current.deletedAt;
+            merged._deletedStamp = currentDeletionStamp;
+          }
+          merged.deleted = true;
+        }
         const incomingRecordStamp = incoming._recordStamp;
         if (!current || compareStamp(incomingRecordStamp, current._recordStamp) > 0) {
           merged.updatedAt = incoming.updatedAt;
@@ -473,6 +572,7 @@ export async function createStore(client, {
     getRecord,
     countRecords,
     applyRecord,
+    deleteRecord,
     listPendingEvents,
     acknowledgeDelivery,
     applyReplicatedEvent,
