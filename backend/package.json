@@ -1,0 +1,16 @@
+{
+  "name": "campus-sis-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "mongodb": "^6.0.0"
+  },
+  "scripts": {
+    "start:campus-a": "node --env-file=../.env src/run-service.mjs campus-a",
+    "start:campus-b": "node --env-file=../.env src/run-service.mjs campus-b",
+    "start:campus-c": "node --env-file=../.env src/run-service.mjs campus-c",
+    "start:middleware": "node --env-file=../.env src/run-service.mjs middleware",
+    "test": "node --test"
+  }
+}
