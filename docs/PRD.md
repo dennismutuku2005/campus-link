@@ -1,405 +1,234 @@
-# CampusLink — Product Requirements and System Design
+# CampusLink
+## Product brief and distributed-system design
 
-| Document control | Value |
+> **A shared academic workspace that keeps working across independent campus services.**
+
+| | |
 |---|---|
 | Product | CampusLink Student Information System |
-| Version | 2.0 |
-| Updated | 8 December 2026 |
-| Status | Product and technical design |
-| Database | MongoDB Atlas; three campus databases in one cluster |
-| Runtime | Separate Node.js processes; Docker is not required |
+| Document | Product brief, architecture, and verification plan |
+| Data platform | MongoDB Atlas |
+| Runtime model | Independent Node.js services; no Docker |
+| Consistency model | Node-local majority commit followed by asynchronous replication |
 
-This document defines the CampusLink system, its distributed design, operating model, and verification plan. It describes the intended behavior and identifies limitations that must be resolved before production use. Performance values are targets or evaluation methods, not measured results.
+## Product intent
 
-## 1. Executive summary
+CampusLink gives university staff a common interface for students, courses, lecturers, and examination results across multiple campuses. The design prioritizes a campus's ability to accept local work even when another campus API is unavailable. A write is durable in the responding campus database before it is reported as successful; middleware then propagates it to other campus databases and exposes the remaining queue.
 
-CampusLink is a web-based student information system for three university campuses. The Next.js frontend connects to a middleware gateway. The gateway authenticates users and routes data operations to three separately running campus APIs:
+The demonstration runs separate services on one machine. Their local ports make process separation visible, but do not by themselves simulate real geographic distance, independent power/network failures, or separate regional database clusters.
 
-| Process | Default port | Campus database |
+## Users, information, and operational problem
+
+| User or team | Need |
+|---|---|
+| University administrator | Maintain all academic resources and review service health |
+| Registrar | Maintain student, course, and lecturer records |
+| Examinations officer | Maintain examination results |
+| Campus operations team | Configure nodes, monitor replication, and recover failed services |
+
+Maintaining separate campus systems without coordinated replication can produce duplicate records, stale course details, delayed results, and contradictory student information. Simultaneous edits can overwrite one another; a campus outage can also interrupt access to shared records. CampusLink distributes student, course, lecturer, and result records, along with version metadata and replication events. Accounts and sessions are managed by middleware in the current release.
+
+Campus ownership is represented by each record's `campus` field. The current system does not use this field as a read-authorization boundary.
+
+## Product behavior and quality goals
+
+### Functional requirements
+
+| ID | Requirement |
+|---|---|
+| F1 | Authenticate configured staff accounts and maintain a signed browser session. |
+| F2 | Enforce administrator, registrar, and examinations-officer write scopes in middleware. |
+| F3 | List, search, create, and update students, courses, lecturers, and examination results. |
+| F4 | Commit each write to the receiving campus's local database and durable outbox in one transaction. |
+| F5 | Deliver outbox events to peer campus APIs and retry failed deliveries after recovery. |
+| F6 | Make replication delivery idempotent so retries do not apply the same event twice. |
+| F7 | Detect stale local versions and deterministically merge concurrent updates from different campuses. |
+| F8 | Report campus API availability, local database health, and pending replication in the dashboard and `/health`. |
+| F9 | Route requests through healthy campus APIs when another campus API process is offline. |
+
+### Non-functional requirements
+
+| Quality | Target behavior | Evidence |
+|---|---|---|
+| Consistency | Eventual convergence after connectivity returns; local writes are majority-acknowledged with their outbox entry | Observe matching record copies and cleared queues |
+| Availability | A campus API outage does not block requests routed through another healthy API | Stop one process and continue reading/writing |
+| Reliability | Outbox entries survive process restarts; duplicate delivery is harmless | Restart middleware/API and replay an event |
+| Security | Sessions, role checks, internal authentication, and TLS for remote service traffic | Negative authorization tests and deployment configuration review |
+| Scalability | Add campus API nodes through explicit endpoint configuration; measure before claiming capacity | Repeat workload at increasing concurrency |
+| Observability | Distinguish campus API health, pending application-level events, and Atlas member telemetry | Inspect dashboard and `/health` while healthy and degraded |
+
+Response-time, throughput, uptime, and recovery targets are not claimed as achieved. The evaluation plan defines how to measure them.
+
+## Architecture and service boundaries
+
+CampusLink is a **multi-tier client–server system** with a middleware-coordinated replication layer. Browser clients never access MongoDB. Middleware owns browser authentication, authorization, routing, health monitoring, and the asynchronous replication loop. Campus APIs own their local academic data and the associated outbox/inbox.
+
+```mermaid
+flowchart LR
+  Staff[Authorized staff] -->|browser :3000| Web[Next.js frontend]
+  Web -->|same-origin HTTP/JSON| M[Middleware :8080]
+  M -->|health-aware HTTP/JSON| A[Campus A API :5001]
+  M -->|health-aware HTTP/JSON| B[Campus B API :5002]
+  M -->|health-aware HTTP/JSON| C[Campus C API :5003]
+
+  A -->|local transaction| DBA[(campuslink_campus_a)]
+  B -->|local transaction| DBB[(campuslink_campus_b)]
+  C -->|local transaction| DBC[(campuslink_campus_c)]
+  M -->|health state| DBM[(campuslink_middleware)]
+  M -.->|poll durable outboxes| A
+  M -.->|replicate and acknowledge| B
+  M -.->|replicate and acknowledge| C
+
+  subgraph Atlas[One MongoDB Atlas cluster]
+    DBA
+    DBB
+    DBC
+    DBM
+  end
+```
+
+| Process | Demonstration port | Local database |
 |---|---:|---|
+| Frontend | `3000` | None |
+| Middleware | `8080` | `campuslink_middleware` |
 | Campus A API | `5001` | `campuslink_campus_a` |
 | Campus B API | `5002` | `campuslink_campus_b` |
 | Campus C API | `5003` | `campuslink_campus_c` |
-| Middleware | `8080` | Uses Campus A database for cluster telemetry |
-| Next.js frontend | `3000` | No direct database access |
 
-The three campus databases are separate logical databases in the **same MongoDB Atlas cluster**. Each contains a copy of the student, course, lecturer, and examination-result collections. Create and update operations run in a MongoDB multi-document transaction that writes all three copies and increments a synchronization sequence in each database. Writes use majority acknowledgement. A failed or partial transaction is not reported as a successful update.
+All four names are logical databases in the **same Atlas cluster**. Atlas's physical replica-set replication and elections are a separate layer from CampusLink's inter-campus replication. Three database names in one cluster are not equivalent to three separately hosted geographic failure domains.
 
-The Atlas replica set provides database-member replication and elections. CampusLink's transaction provides cross-database campus synchronization. These are separate layers and must not be presented as the same mechanism.
+### Communication and coordination
 
-## 2. Problem analysis
-
-### 2.1 Current problems addressed
-
-When campuses maintain independent student systems without a synchronization design, the university can experience:
-
-- Multiple records for the same student, course, or lecturer.
-- Different values for the same record at different campuses.
-- Lost changes when two users update a record concurrently.
-- Slow manual reconciliation and delayed access to examination results.
-- Campus service outages that prevent users from reaching shared records.
-- Unclear responsibility for authorization, consistency, backup, and recovery.
-- Difficulty measuring whether the campus services and stored copies are healthy.
-
-### 2.2 Users
-
-| User | Primary tasks | Current access |
+| Link | Mechanism | Purpose |
 |---|---|---|
-| Administrator | Manage all academic resources and review system status | Read and write all four resources |
-| Registrar | Maintain students, courses, and lecturer records | Read all resources; write students, courses, and lecturers |
-| Examinations officer | Maintain examination results | Read all resources; write results |
-| System operator | Start services, configure Atlas, observe health, and restore service | Environment and infrastructure access; no separate operator UI |
+| Browser → Next.js | Same-origin web requests | UI and session-aware requests |
+| Next.js → middleware | HTTP/JSON | Server-side application API and protection of backend secrets |
+| Middleware → campus API | Authenticated HTTP/JSON with internal bearer key | Health probes, user requests, outbox polling, event delivery, and acknowledgements |
+| Campus API → local Atlas database | MongoDB Node.js driver over TLS | Local read, write, and transaction |
+| Atlas members | Atlas-managed replica-set protocol | Database-member replication and elections |
 
-The current role model does not filter records by user or campus. Campus assignment shown in the UI is contextual information, not an authorization boundary.
+The middleware polls each configured campus outbox, forwards each pending event to the named peers, then acknowledges successful delivery at the source. Delivery is at-least-once: the middleware may retry after a timeout or crash. Destination inbox records make event processing idempotent. The campus APIs do not call one another directly.
 
-### 2.3 Shared resources and distributed information
+## Where records live
 
-| Resource | Shared information |
-|---|---|
-| Student records | Identifier, name, university email, programme, campus, year |
-| Course information | Identifier, name, department, credits, campus |
-| Lecturer information | Identifier, name, university email, department, campus |
-| Examination results | Identifier, student ID, course ID, grade, semester, campus |
-| Operational state | Campus API availability, database availability, synchronization sequence, Atlas replica-set telemetry |
-
-### 2.4 Distributed-environment challenges
-
-- **Concurrent writes:** two campuses may submit changes based on the same old version.
-- **Cross-database atomicity:** every campus database must receive a mutation, or none may be acknowledged as committed.
-- **Partial outages:** an API process can fail while Atlas remains available; a campus database can be unreachable while the APIs remain up.
-- **Stale reads:** local reads must not be presented as synchronized when database copies disagree.
-- **Network latency and partitions:** timeouts can leave a client uncertain whether a transaction committed.
-- **Identity and authorization:** shared data requires role checks and an internal service credential.
-- **Operational transparency:** API health must not be confused with Atlas member health or campus database synchronization.
-- **Scope limits:** the three campus databases reside in one cluster and are not three independent geographic failure domains.
-
-## 3. Goals, scope, and requirements
-
-### 3.1 Goals
-
-1. Provide shared access to student, course, lecturer, and examination-result records.
-2. Run each campus API independently on a separate local port.
-3. Keep three logical campus databases synchronized for successful writes.
-4. Reject stale or conflicting updates rather than silently overwrite data.
-5. Continue routing through healthy APIs when one campus API process is stopped.
-6. Make API status, campus database status, synchronization state, and Atlas telemetry visible.
-7. Keep deployment and demonstration possible without Docker.
-
-### 3.2 Functional requirements
-
-| ID | Requirement | Acceptance evidence |
+| Resource | Application distribution | Reason |
 |---|---|---|
-| FR-01 | Authenticate configured users and provide sign-out | Valid credentials issue a signed session; invalid credentials receive `401`; logout revokes the session |
-| FR-02 | Enforce role-based write permissions on the server | Unauthorized role/resource combinations receive `403` |
-| FR-03 | List, retrieve, create, and update the four academic resource types | API and UI return valid records and report missing records with `404` |
-| FR-04 | Store a copy of every resource in each campus database | A committed write through one API can be read through all three APIs |
-| FR-05 | Commit writes to all three campus databases atomically | A successful write acknowledges majority commit; a transaction failure produces no success response |
-| FR-06 | Reject duplicate IDs, unique emails, and stale versions | Duplicate or stale updates return `409` |
-| FR-07 | Detect API/database availability and synchronization state | `/health` and the dashboard distinguish offline, synchronized, mismatched, and unknown states |
-| FR-08 | Route requests through available campus APIs | Stopping one campus API leaves the other APIs available to the gateway |
-| FR-09 | Seed fictional demo data only when explicitly enabled | `SEED_DEMO_DATA=true` inserts fixtures; false leaves records unchanged |
-| FR-10 | Expose Atlas replica-set telemetry only when the Atlas user permits it | Missing monitoring permission is shown as unknown, not as healthy or zero-lag |
+| Students | Replicated in Campus A, B, and C databases | All campus services need a shared student view |
+| Courses | Replicated in Campus A, B, and C databases | Course information is shared across locations |
+| Lecturers | Replicated in Campus A, B, and C databases | Enables cross-campus academic workflows |
+| Examination results | Replicated in Campus A, B, and C databases | Authorized examination staff need current results |
+| Outbox | Local to the originating campus database | A local write and its replication obligation commit atomically |
+| Inbox | Local to each destination campus database | Records already-applied event IDs for retry deduplication |
+| Middleware node status | `campuslink_middleware` | Persists the latest observed campus health |
+| Staff accounts | Middleware environment configuration | Environment-provisioned identities in this release |
 
-### 3.3 Non-functional requirements
+Each campus database contains `students`, `courses`, `lecturers`, `results`, `_replication_outbox`, and `_replication_inbox`. The middleware database contains `_campus_node_status`. Student and lecturer email addresses have a unique index within each campus database. That unique index cannot enforce a global constraint while sites are disconnected.
 
-| Area | Requirement | Verification |
-|---|---|---|
-| Consistency | Every successful mutation is committed to all configured campus databases in one transaction | Compare record versions and `_campus_sync.sequence` values |
-| Reliability | If a write cannot reach every campus database, abort and report a service error | Stop or restrict a test database and verify no success acknowledgement |
-| Availability | If one campus API process fails while Atlas is reachable, route through another healthy API | Stop one local API and submit a read and write |
-| Security | Keep Atlas URI and signing keys on the server; verify roles at middleware | Configuration review and negative authorization tests |
-| Scalability | API processes remain independently deployable and the data model can be load-tested under increasing concurrency | Add a campus API process/port configuration and run a benchmark; horizontal autoscaling is not currently implemented |
-| Performance | Collect p50/p95/p99 latency, throughput, and failure rates; do not claim values before measurement | Benchmark under a recorded Atlas tier, region, dataset, and concurrency |
-| Observability | Report API process, database reachability, sync sequence, and Atlas topology separately | Inspect `/health` and dashboard during normal and degraded operation |
+## A record change from commit to convergence
 
-## 4. Selected distributed architecture
+```mermaid
+sequenceDiagram
+  actor Staff
+  participant M as Middleware
+  participant A as Origin campus API
+  participant DB_A as Origin Atlas database
+  participant B as Peer campus API
+  participant DB_B as Peer Atlas database
 
-### 4.1 Architecture choice
+  Staff->>M: Authenticated write + expectedVersion
+  M->>M: Check role and validate fields
+  M->>A: Forward request
+  A->>DB_A: Transaction: update record + insert outbox event
+  DB_A-->>A: Majority-acknowledged local commit
+  A-->>M: Local success; replication pending
+  M-->>Staff: Return committed record
+  M->>A: Poll durable outbox
+  A-->>M: Event with snapshot, vector, and field stamps
+  M->>B: POST event over authenticated HTTP
+  B->>DB_B: Transaction: merge record + insert inbox event ID
+  DB_B-->>B: Event applied (or already applied)
+  B-->>M: Acknowledge event ID
+  M->>A: Mark destination delivered in outbox
+```
 
-CampusLink uses a **multi-tier client–server architecture**:
+The outbox and academic record are stored in the same local transaction. A successful response means that the local write and replication obligation were committed with majority write concern; it does **not** claim all campus databases have already converged. The response includes a local acknowledgement and pending replication status. The dashboard reports queue depth and campus state.
 
-1. **Presentation tier:** Next.js browser UI on port `3000`.
-2. **Middleware tier:** authentication, authorization, health checks, and campus API routing on port `8080`.
-3. **Campus service tier:** three independent Node.js API processes on ports `5001`, `5002`, and `5003`.
-4. **Data tier:** one MongoDB Atlas cluster containing three logical campus databases.
+### Concurrent edits and conflict behavior
 
-This is not a peer-to-peer architecture. Campus APIs expose application endpoints; Atlas hosts the data and transaction boundary. The campus servers are separate runtime processes, not separate source-code copies. Each process uses the same service implementation with campus-specific configuration.
+For ordinary edits, a client submits the version it read as `expectedVersion`. The receiving campus API compares it with that campus's current version and returns `409 Conflict` if it is stale.
 
-### 4.2 Architecture diagram
+Two campuses may be temporarily disconnected and both accept edits to the same record. Each record carries a version vector with one counter per campus and per-field logical timestamps:
+
+1. A destination merges each version-vector component using the maximum observed counter. The public record version is the sum of those counters, so it increases to include both independent commits.
+2. Fields changed independently are merged separately, preserving both values.
+3. If both events changed the same field at equal logical time, the lexically greater stable campus ID wins. This deterministic tie-break ensures replicas converge, but it does not replace human review for business-critical disagreements.
+4. An event that violates a destination's unique email constraint is not acknowledged. It remains pending and is logged for operator resolution; the application does not silently discard it.
+
+This design intentionally trades immediate cross-campus consistency for local write availability during a peer outage. Reads are served by a healthy campus replica and can be stale until its queue catches up.
+
+## Failure handling and recovery
 
 ```mermaid
 flowchart LR
-  Browser[Browser] -->|HTTP :3000| UI[Next.js UI]
-  UI -->|same-origin rewrites| Gateway[Middleware :8080]
-  Gateway -->|health-aware HTTP/JSON| A[Campus A API :5001]
-  Gateway -->|health-aware HTTP/JSON| B[Campus B API :5002]
-  Gateway -->|health-aware HTTP/JSON| C[Campus C API :5003]
-
-  A -->|read A; transactional writes A+B+C| Atlas[(One Atlas cluster)]
-  B -->|read B; transactional writes A+B+C| Atlas
-  C -->|read C; transactional writes A+B+C| Atlas
-  Gateway -->|health and topology| Atlas
-
-  subgraph Logical databases
-    DB_A[(campuslink_campus_a)]
-    DB_B[(campuslink_campus_b)]
-    DB_C[(campuslink_campus_c)]
-  end
-  Atlas --- DB_A
-  Atlas --- DB_B
-  Atlas --- DB_C
+  User[Staff] --> M[Middleware]
+  M -->|healthy| A[Campus A API + local DB]
+  M -->|healthy| B[Campus B API + local DB]
+  M -.->|offline; queued events wait| C[Campus C API stopped]
+  A -->|durable outbox| QA[(Campus A outbox)]
+  B -->|durable outbox| QB[(Campus B outbox)]
+  M -->|poll, retry, acknowledge| QA
+  M -->|poll, retry, acknowledge| QB
+  C -.->|replay on restart| QC[(Campus C inbox)]
 ```
 
-### 4.3 Communication
-
-| From / to | Mechanism | Purpose |
-|---|---|---|
-| Browser ↔ Next.js | HTTPS in deployment; local HTTP for development | Render UI and keep browser calls same-origin |
-| Next.js → middleware | HTTP/JSON proxy | Forward login, health, and academic API calls |
-| Middleware → campus APIs | HTTP/JSON with an internal bearer key | Health probes and application operations |
-| Campus APIs → Atlas | MongoDB Node.js driver over TLS | Local database reads, indexes, transactions, topology discovery |
-| Atlas members ↔ members | Atlas-managed replica-set protocol | Database-member replication and election |
-| Campus database A ↔ B ↔ C | MongoDB transaction initiated by a campus API | Atomic cross-database record and checkpoint writes within one cluster |
-
-Middleware health-checks campus APIs concurrently. It uses round-robin ordering among healthy APIs. It retries failed reads where safe. It does not send an uncertain write a second time after losing the response; the UI is told to reload and check the record.
-
-### 4.4 Three-campus communication diagram
-
-```mermaid
-flowchart LR
-  Gateway[Middleware :8080]
-  A[Campus A API :5001]
-  B[Campus B API :5002]
-  C[Campus C API :5003]
-  Atlas[(MongoDB Atlas transaction boundary)]
-
-  Gateway <-->|HTTP/JSON, health probes| A
-  Gateway <-->|HTTP/JSON, health probes| B
-  Gateway <-->|HTTP/JSON, health probes| C
-  A -->|MongoDB driver| Atlas
-  B -->|MongoDB driver| Atlas
-  C -->|MongoDB driver| Atlas
-  Atlas --> DB_A[(Database A)]
-  Atlas --> DB_B[(Database B)]
-  Atlas --> DB_C[(Database C)]
-```
-
-Campus A, Campus B, and Campus C share records through the Atlas transaction boundary. The campus APIs do not call each other directly; the middleware routes client requests and Atlas coordinates the atomic database transaction.
-
-## 5. Resource distribution and database design
-
-### 5.1 Distribution decision
-
-| Resource | Storage model | Reason |
-|---|---|---|
-| Student records | Replicated to A, B, and C databases | Each campus API can read shared student data locally; transactional updates prevent partial copies |
-| Course information | Replicated to A, B, and C databases | A shared catalogue is available across campuses |
-| Lecturer information | Replicated to A, B, and C databases | Teaching staff can be referenced across campus workflows |
-| Examination results | Replicated to A, B, and C databases | Authorized users at each campus can read current results |
-| Authentication accounts | Centralized in middleware environment configuration | Current sign-in accounts are provisioned as environment variables |
-| Atlas physical replication | Managed by Atlas | Atlas maintains its own cluster member copies and elections |
-
-Each campus database contains these collections: `students`, `courses`, `lecturers`, `results`, and `_campus_sync`. Each academic record has a stable `_id`/`id`, integer `version`, and `updatedAt` timestamp. Campus assignment is a data attribute; it is not physical sharding.
-
-### 5.2 Why use separate databases in one cluster?
-
-- Gives each campus API a clear local database target for reads and a visible database identity.
-- Allows the dashboard to show the three logical campus database names and sync checkpoints.
-- Demonstrates cross-database transactions independently of Atlas's physical replica-set mechanics.
-- Retains a shared Atlas transaction boundary.
-
-This design does **not** isolate each campus into a separate Atlas cluster, region, account, or independent disaster-recovery boundary. Do not treat logical database separation as geographic database distribution.
-
-## 6. Communication, synchronization, and consistency
-
-### 6.1 Transaction protocol
-
-For create or update, a campus API:
-
-1. Validates the resource fields and record ID.
-2. Starts a MongoDB transaction using snapshot read concern and majority+journaled commit concern.
-3. Applies the insert or version-conditional update to all three campus databases.
-4. Increments the `_campus_sync` sequence in all three databases.
-5. Commits once; returns success only after the transaction commit succeeds.
-
-The three databases must be in the **same Atlas cluster** because MongoDB transactions do not span separate clusters. Database names are configured separately through `.env`.
-
-### 6.2 Concurrent update scenario
-
-Suppose Campus A and Campus C read student version `7`.
-
-1. Campus A submits an update with `expectedVersion: 7`.
-2. Its transaction matches version `7` in all three databases, writes the new fields, increments each record to version `8`, and advances each sync sequence.
-3. Campus C then submits an update with `expectedVersion: 7`.
-4. The version condition no longer matches. Campus C's transaction aborts and the API returns `409 Conflict`.
-
-If any campus database contains a different version, the transaction aborts rather than silently choosing one copy. The health endpoint also reports a sync-sequence mismatch as degraded. Administrators must investigate a mismatch; the application does not automatically overwrite a database to hide it.
-
-### 6.3 Synchronization health
-
-Each campus API health check:
-
-- Pings all three configured campus databases.
-- Reads the `_campus_sync` sequence from each database with majority read concern.
-- Reports synchronized only when all databases are reachable and all three sequences match.
-
-The middleware reports `online`, `synchronized`, the last agreed sequence, and each database status. Sequence equality is a synchronization checkpoint for writes made through this application; it is not a cryptographic proof that someone has not manually edited records outside the application. Do not modify the campus collections directly.
-
-### 6.4 Failure outcomes
-
-| Condition | Expected behavior |
+| Failure | Expected behavior |
 |---|---|
-| One campus API process unavailable | Middleware routes through a different healthy process |
-| One campus database unavailable | Campus health is degraded; writes fail without partial success |
-| Cross-database sequence mismatch | Campus API is not considered healthy for normal routing; investigate the mismatch |
-| Two stale updates race | One commits; the other receives `409` |
-| Atlas transaction/majority unavailable | Return a service error; do not fabricate acknowledgement |
-| Client loses response after submit | Outcome may be uncertain; refetch the record before retrying |
-| Atlas member failure | Atlas manages member health and election; app failover is a separate event |
+| One campus API process is stopped | Middleware excludes it from routing. Other reachable campus APIs continue serving their local data. |
+| A destination campus API is offline | Source outbox entries remain pending; middleware retries on later polling cycles. |
+| A source campus API is offline after committing | Its outbox remains in its Atlas database; the worker can poll it after the API returns. |
+| Middleware restarts | Campus outboxes retain delivery work; event IDs make retry safe. Middleware sessions are lost because current session state is in memory. |
+| A campus database is unavailable | That node cannot serve local requests or commit writes. Other campus databases continue to serve available local work. |
+| Middleware database is unavailable | Browser gateway reports degraded health; local campus data/outboxes remain intact, but gateway coordination needs recovery. |
+| Atlas cluster is unavailable | Campus APIs cannot commit or read local data; local majority durability depends on Atlas availability. |
+| Atlas member fails | Atlas handles its own replica-set election/recovery; restarting a CampusLink API is not an Atlas election. |
+| Duplicate email appears at separate sites | Destination rejects the conflicting event and leaves it pending for manual resolution. |
 
-## 7. Fault tolerance and recovery
+Outbox/inbox persistence provides retry and deduplication, not backup. Configure Atlas automated backups, retention, point-in-time recovery, and tested restore procedures according to institutional RPO/RTO. Never conduct destructive restore tests against production.
 
-### 7.1 Campus API failure
+## Security and privacy
 
-The middleware probes all configured API ports. If Campus B API stops:
-
-1. Its health probe fails.
-2. Middleware excludes it from routing.
-3. Reads and writes go through Campus A or Campus C API.
-4. Those APIs access the same Atlas cluster and transactionally write all three logical campus databases.
-5. When Campus B restarts, it serves the already-synchronized Campus B database.
-
-This provides application-process failover as long as Atlas remains available and synchronized.
-
-### 7.2 Atlas database failure
-
-Atlas manages its replica-set member replication and primary election according to the selected Atlas tier and topology. The MongoDB driver discovers topology changes. CampusLink does not manually elect a primary or simulate Atlas database members. If a transaction cannot satisfy required commit concerns, the operation fails or reports an uncertain outcome.
-
-### 7.3 Backups and recovery
-
-Atlas backup, point-in-time recovery, retention, and restore drills must be configured for the chosen Atlas tier and institutional policy. This application does not create database backups or automate restore. Before real records are used:
-
-- Define RPO and RTO.
-- Enable an appropriate Atlas backup policy.
-- Test restoring a backup to a separate test environment.
-- Document verification and recovery ownership.
-- Never test restore or destructive operations on production data.
-
-### 7.4 API failure illustration
-
-```mermaid
-flowchart LR
-  Client[Authorized user] --> Gateway[Middleware gateway]
-  Gateway -->|healthy| APIA[Campus A API :5001]
-  Gateway -->|unavailable; excluded| APIB[Campus B API :5002 - offline]
-  Gateway -->|healthy| APIC[Campus C API :5003]
-  APIA -->|transaction| Atlas[(Atlas cluster)]
-  APIC -->|transaction| Atlas
-  Atlas --> DBA[(Campus A DB)]
-  Atlas --> DBB[(Campus B DB)]
-  Atlas --> DBC[(Campus C DB)]
-```
-
-The Campus B **API process** is unavailable in this example; its logical Atlas database remains reachable. Campus A or Campus C can still commit records to all three databases. If an Atlas database becomes unreachable instead, the transaction fails closed.
-
-## 8. Security design
-
-| Security property | Current design |
+| Control | Current behavior |
 |---|---|
-| Authentication | Environment-configured email/password accounts; password hashes use Node.js `scrypt` |
-| Session | Signed, eight-hour `HttpOnly`, `SameSite=Lax` cookie; in-memory middleware session state |
+| Authentication | Environment-configured email/password accounts; Node.js `scrypt` password hashing |
+| Browser session | Signed eight-hour `HttpOnly`, `SameSite=Lax` cookie; in-memory session state |
 | Authorization | Middleware checks administrator, registrar, and examinations-officer write scopes |
-| Internal service access | Campus data endpoints require an independent bearer key of at least 32 characters |
-| Confidentiality in transit | MongoDB Atlas driver uses TLS; enable HTTPS for browser and service traffic in deployment |
-| Integrity | Request field allowlists, record version checks, transactions, unique indexes, majority commit |
-| Secrets | Atlas URI, session secret, internal key, and passwords are environment values; `.env` is ignored |
-| Database access | Atlas application user should have `readWrite` only for the three campus databases |
-| Monitoring | Atlas `replSetGetStatus` requires an additional monitoring privilege; absence is reported as unknown |
+| Internal API | Campus data/replication endpoints require a bearer key of at least 32 characters |
+| Confidentiality | MongoDB driver uses TLS; remote browser and API links must use HTTPS |
+| Integrity | Field allowlists, local expected-version checks, unique indexes, transactions, event IDs, and field stamps |
+| Secrets | Atlas URI, account passwords, session secret, and internal key are environment values; `.env` must remain private |
+| Database access | Application user should have `readWrite` on only the four CampusLink databases |
+| Monitoring | Atlas replica-set telemetry is optional and displayed as unknown when unavailable |
 
-### 8.1 Security gaps before production
+The application currently lacks campus-scoped read authorization, persistent user management, MFA/SSO, persistent/shared sessions, audit history, rate limiting, a formal CSRF token flow, and automated secret rotation. Use synthetic data for demonstrations. Before real student information is introduced, complete institutional privacy, access-control, retention, audit, and incident-response reviews.
 
-- No persistent user directory, invitation workflow, password reset, MFA, or SSO.
-- No record-level campus authorization; authenticated roles can currently read all resources.
-- In-memory sessions are not shared across multiple middleware processes and are lost on middleware restart.
-- No dedicated audit log or immutable record history.
-- No configured rate limiting, formal CSRF token flow, or automated secret rotation.
-- Local development uses HTTP and `COOKIE_SECURE=false`; production must use HTTPS and secure cookies.
-- Real student data requires institutional privacy review, retention rules, least privilege, auditability, and a tested incident process.
-
-## 9. User interface and system behavior
-
-The dashboard provides:
-
-- Sign-in and role-aware controls.
-- Directories and search for students, courses, lecturers, and exam results.
-- Create and edit forms with server-side validation.
-- Conflict messages when a record version is stale.
-- Separate views for campus API health, each campus database name/sequence, and Atlas replica-set telemetry.
-- Unknown or degraded labels when the system cannot verify a status.
-
-The browser never connects directly to MongoDB. Data requests pass through the same-origin Next.js proxy to the middleware.
-
-## 10. API contract
-
-### 10.1 Browser-facing middleware endpoints
-
-| Method | Path | Purpose |
-|---|---|---|
-| `POST` | `/auth/login` | Authenticate and issue session cookie |
-| `POST` | `/auth/logout` | Revoke current session |
-| `GET` | `/auth/me` | Return signed-in user |
-| `GET` | `/health` | Report campus API, campus database synchronization, and Atlas status |
-| `GET` | `/api/summary` | Return resource counts |
-| `GET` | `/api/{students\|courses\|lecturers\|results}` | List a resource |
-| `GET` | `/api/{resource}/{id}` | Read one record |
-| `POST` | `/api/{resource}` | Create and replicate a record |
-| `PUT` | `/api/{resource}/{id}` | Update using `expectedVersion` |
-
-### 10.2 Internal campus API endpoints
-
-| Method | Path | Purpose |
-|---|---|---|
-| `GET` | `/internal/health` | Database reachability and sync checkpoint |
-| `GET` | `/internal/summary` | Resource counts |
-| `GET` | `/internal/records/{resource}` | List from the campus-local database |
-| `GET` | `/internal/records/{resource}/{id}` | Read from the campus-local database |
-| `POST` | `/internal/records/{resource}` | Transactional create across campus databases |
-| `PUT` | `/internal/records/{resource}/{id}` | Transactional, version-checked update |
-
-Internal resource endpoints require the `INTERNAL_API_KEY` bearer token.
-
-### 10.3 Error behavior
-
-| HTTP status | Meaning |
-|---|---|
-| `400` | Invalid fields, ID, or missing `expectedVersion` |
-| `401` | Missing/invalid session or internal bearer key |
-| `403` | Role cannot write the requested resource |
-| `404` | Requested record does not exist |
-| `409` | Duplicate ID/email or stale record version |
-| `503` | No healthy campus API, database unavailable, or transaction unavailable |
-
-If a transaction commit response is lost, the operation's outcome can be uncertain. The client must reload the record before another update.
-
-## 11. Performance evaluation plan
+## Evaluation plan
 
 | Measure | Collection method |
 |---|---|
-| Response time | Timestamp each request; report p50, p95, and p99 separately for reads and writes |
-| Throughput | Count successful CRUD operations per second at fixed concurrency |
-| Network latency | Measure middleware-to-campus API round trips and API-to-Atlas command duration |
-| Availability | Sample `/health`; calculate healthy API, database, and synchronized-database percentages independently |
-| Failure recovery time | Stop one campus API; time until the next successful request through another API |
-| Transaction latency | Measure from mutation request to majority-acknowledged transaction response |
-| Conflict rate | Count `409` responses under concurrent versioned updates |
-| Synchronization state | Record all three `_campus_sync.sequence` values and time to detect any mismatch |
-| Scalability | Repeat the same benchmark with increasing concurrent clients and dataset sizes |
+| Response time | Timestamp reads and local writes; report p50, p95, and p99 separately |
+| Throughput | Count successful operations per second at fixed concurrency; include conflicts and failures |
+| Availability | Sample `/health`; calculate middleware and each campus API's uptime independently |
+| Replication lag | Record event commit and destination receipt times; report pending count and time-to-clear |
+| Recovery time | Stop a campus API, measure detection and retry recovery after restart |
+| Network latency | Measure middleware-to-campus API round trips and Atlas command durations |
+| Conflict rate | Count stale-version responses and concurrent same-field merges |
+| Scalability | Repeat controlled workloads with more clients, larger datasets, and configured nodes |
 
-Every benchmark report should state Atlas cluster tier, region, Node.js version, dataset size, client concurrency, test duration, timeouts, retries, and failed requests. No performance threshold is claimed to have been measured by the current project.
+For each run, record Atlas tier/region, Node.js version, dataset size, concurrency, duration, retry policy, timeouts, and failures. Do not claim a performance target has been met until the benchmark has been run and reported.
 
-## 12. Configuration and operation
+## Running and reviewing the project
 
-Configuration is kept in the repository-root `.env` file. Start processes in separate terminals:
+Configure `.env` using the root `.env.example`, then start each process in a separate terminal:
 
 ```powershell
 npm --prefix backend run start:campus-a
@@ -409,105 +238,54 @@ npm --prefix backend run start:middleware
 npm --prefix frontend run dev
 ```
 
-Each command runs in its own terminal; do not paste all five commands into one foreground terminal. The API processes use ports `5001`, `5002`, and `5003`; middleware uses `8080`; frontend development uses `3000`.
+Open [http://localhost:3000](http://localhost:3000). Set `SEED_DEMO_DATA=true` to create fictional fixtures at Campus A; the middleware will distribute them to B and C. Use Atlas Data Explorer to compare the four logical databases and observe outbox/inbox entries.
 
-See the root [README](../README.md) for Atlas setup, environment variables, dependency installation, test commands, failover demonstration, and troubleshooting.
+Automated checks:
 
-## 13. Testing and acceptance plan
-
-### Unit tests
-
-- Authentication, invalid credentials, session issuance, logout, and configuration validation.
-- Demo data seeding and public record serialization.
-- Version increment and stale-version rejection.
-- Duplicate record rejection and field allowlists.
-- Writes visible through the independent in-memory campus database views.
-- Sync-sequence agreement and mismatch status.
-
-### Atlas-backed integration test
-
-The optional integration test starts three campus APIs and the gateway as separate local processes. It verifies sign-in, authorization, writes across all three Atlas databases, concurrent version conflict handling, API process failure and recovery, and reading the stored record through another campus API. It requires a disposable Atlas test cluster that supports multi-document transactions and the `MONGO_TEST_URI` variable.
-
-### Acceptance checklist
-
-- [ ] Each service starts on its documented port without Docker.
-- [ ] All three campus databases report reachable and synchronized.
-- [ ] A write through any campus API appears in all three databases.
-- [ ] Concurrent writes with the same version cannot both commit.
-- [ ] One stopped campus API does not prevent operations through the remaining APIs.
-- [ ] A database outage or sync mismatch is shown as degraded and does not receive a false success.
-- [ ] Role restrictions are enforced by the middleware.
-- [ ] Atlas member telemetry is reported separately from API and database-copy status.
-- [ ] Atlas backup and recovery settings are configured and restore-tested before production.
-
-## 14. Deployment boundaries and roadmap
-
-Current scope is a development/demo deployment on one machine with separate local processes and one remote Atlas cluster. Running processes on separate ports demonstrates service separation; it does not simulate geographic network partitions, independent campus power/network failures, separate Atlas clusters, or institutional disaster recovery. For remote sites, configure `CAMPUS_NODES` with the campus API hostnames and place TLS termination and network controls in front of the HTTP campus services.
-
-Production planning should add:
-
-1. User provisioning, MFA/SSO, persistent shared sessions, and campus-level record authorization.
-2. HTTPS termination, formal CSRF protection, rate limiting, centralized secret management, and rotation.
-3. Immutable audit history, retention policy, and change attribution.
-4. Atlas backup policy, restore automation, and tested RPO/RTO.
-5. Structured metrics, alerting, tracing, and a measured capacity plan.
-6. A reviewed migration tool for existing student databases and a controlled reconciliation procedure.
-
-## 15. Final system design
-
-The system implements **Campus A ↔ Campus B ↔ Campus C** as shared, synchronized sites. The arrows represent information sharing through the middleware and common Atlas transaction—not direct campus-to-campus API calls.
-
-```mermaid
-flowchart LR
-  Browser[Authorized campus users] --> UI[Next.js :3000]
-  UI --> Gateway[Middleware :8080]
-  Gateway <-->|health-aware requests| A[Campus A :5001]
-  Gateway <-->|health-aware requests| B[Campus B :5002]
-  Gateway <-->|health-aware requests| C[Campus C :5003]
-
-  A -->|local reads; multi-database transaction writes| Atlas[(One MongoDB Atlas cluster)]
-  B -->|local reads; multi-database transaction writes| Atlas
-  C -->|local reads; multi-database transaction writes| Atlas
-  Gateway -->|database status and Atlas telemetry| Atlas
-
-  Atlas --> DBA[(campuslink_campus_a)]
-  Atlas --> DBB[(campuslink_campus_b)]
-  Atlas --> DBC[(campuslink_campus_c)]
+```powershell
+npm --prefix backend test
+npm --prefix frontend run build
 ```
 
-| Design concern | Final decision |
-|---|---|
-| Distributed resources | Students, courses, lecturers, and results are copied to all three campus databases |
-| Communication | Browser to Next.js same-origin proxy; middleware to campus APIs over HTTP/JSON; services to Atlas through the MongoDB driver |
-| Storage | Three separate logical Atlas databases in one cluster; each API reads its own campus database |
-| Replication | A majority-acknowledged transaction writes each mutation and its sync checkpoint to all campus databases; Atlas independently replicates cluster data |
-| Synchronization | Expected record version, atomic transaction, and matching `_campus_sync.sequence` values |
-| Fault tolerance | Middleware detects failed campus API processes and routes through a healthy API; Atlas provides database-member failover |
-| Security | Signed HttpOnly sessions, role checks, internal bearer key, Atlas TLS, environment-held secrets, least-privilege database access |
-| Recovery | Atlas backups and restore drills must be enabled and tested separately; CampusLink does not claim to implement backup automation |
-| Geographic limitation | Local ports simulate independent campus services, not geographically separated networks. Deploy each process at its campus host and configure `CAMPUS_NODES` with reachable endpoints behind TLS termination for a real WAN demonstration |
+The optional multi-process integration test requires `MONGO_TEST_URI` pointed to a **disposable** Atlas cluster that supports transactions. It creates `<prefix>_campus_a`, `<prefix>_campus_b`, `<prefix>_campus_c`, and `<prefix>_middleware` with synthetic data. Remove these test databases after testing; never use production data.
 
-This design supports resource sharing, concurrency control, service communication, transparency, consistency, and API-process fault tolerance. It does not claim independent regional database failure isolation because the three logical databases share one Atlas cluster.
+### Acceptance evidence
 
-## 16. Repository structure
+- Each service starts on its documented port and connects only to its own logical database.
+- Local writes commit an outbox event before returning success.
+- Duplicate event delivery does not apply the same event twice.
+- Independent concurrent field updates converge; same-field tie resolution is deterministic.
+- Stopping a campus API does not prevent work through the remaining healthy APIs.
+- The recovered API receives queued events and reports an empty pending queue when caught up.
+- Unique-field replication conflicts remain visible as pending work rather than being reported as synchronized.
+- Atlas topology health is not confused with application-level replication health.
+
+## Boundaries and next increments
+
+This project demonstrates resource sharing, independent processes, message passing, concurrency, eventual consistency, retries, fault detection, and security boundaries. It does not claim regional disaster recovery: the four logical databases share one Atlas cluster, and local processes are usually on one computer during the demo.
+
+Recommended future work includes campus-scoped authorization, persistent identity and sessions, audit/event review workflows, conflict-resolution tooling, global unique-value allocation, multiple independent regional database deployments, backup/restore drills, and measured performance objectives.
+
+## Project structure
 
 ```text
 backend/
   src/
     auth.mjs           Session authentication and role configuration
-    run-service.mjs    Campus-specific process and port configuration
-    seed.mjs           Demo data and field allowlists
-    server.mjs         Middleware and campus HTTP APIs
-    store.mjs          Atlas database transactions and synchronization checks
+    coordinator.mjs    Middleware health-state persistence and Atlas telemetry
+    run-service.mjs    Campus-specific ports, database names, and seed behavior
+    seed.mjs           Fictional records and field allowlists
+    server.mjs         Middleware, campus APIs, and replication worker
+    store.mjs          Local records, transactional outbox/inbox, and conflict merge
   test/
     auth.test.mjs
     distributed.test.mjs
     store.test.mjs
 frontend/
-  src/app/              Next.js UI and styles
+  src/app/              Next.js dashboard and styles
 docs/
-  PRD.md                Project report and full system design
-  PRESENTATION.md       Timed 10–15 minute presentation outline
-.env.example            Safe environment-variable template
+  PRD.md                This product brief and distributed-system design
+  PRESENTATION.md       Timed presentation and demo guide
+.env.example            Safe configuration template
 README.md               Setup and operator guide
 ```

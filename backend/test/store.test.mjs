@@ -2,180 +2,252 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createStore } from "../src/store.mjs";
 
+function matches(document, filter) {
+  return Object.entries(filter).every(([key, expected]) => {
+    if (key === "pendingTargets" && expected && typeof expected === "object" && "$ne" in expected) {
+      return document.pendingTargets?.length > 0;
+    }
+    if (key === "pendingTargets" && typeof expected === "string") {
+      return document.pendingTargets?.includes(expected);
+    }
+    return document[key] === expected;
+  });
+}
+
 class MemoryCollection {
-  constructor() {
+  constructor(name) {
+    this.name = name;
     this.documents = new Map();
   }
 
   async createIndex() {}
 
-  async bulkWrite(operations) {
-    let upsertedCount = 0;
-    for (const { updateOne } of operations) {
-      if (!this.documents.has(updateOne.filter._id)) {
-        this.documents.set(updateOne.filter._id, { ...updateOne.update.$setOnInsert });
-        upsertedCount += 1;
-      }
-    }
-    return { upsertedCount };
-  }
-
-  find() {
+  find(filter = {}) {
     const collection = this;
     return {
-      sort() { return this; },
+      sort(specification) { this.specification = specification; return this; },
+      limit(value) { this.maximum = value; return this; },
       async toArray() {
-        return [...collection.documents.values()].sort((first, second) => first.id.localeCompare(second.id));
+        let documents = [...collection.documents.values()].filter((document) => matches(document, filter));
+        if (this.specification) {
+          const [field, direction] = Object.entries(this.specification)[0];
+          documents.sort((first, second) => String(first[field]).localeCompare(String(second[field])) * direction);
+        }
+        return documents.slice(0, this.maximum).map((document) => structuredClone(document));
       }
     };
   }
 
   async findOne(filter) {
-    return this.documents.get(filter._id) || null;
+    const document = [...this.documents.values()].find((candidate) => matches(candidate, filter));
+    return document ? structuredClone(document) : null;
   }
 
-  async countDocuments() {
-    return this.documents.size;
+  async countDocuments(filter = {}) {
+    return [...this.documents.values()].filter((document) => matches(document, filter)).length;
+  }
+
+  assertUnique(document, exceptId) {
+    if (!["students", "lecturers"].includes(this.name) || !document.email) return;
+    const duplicate = [...this.documents.values()].some((existing) =>
+      existing._id !== exceptId && existing.email === document.email
+    );
+    if (duplicate) throw Object.assign(new Error("Duplicate email"), { code: 11000 });
   }
 
   async insertOne(document) {
-    const duplicateEmail = document.email && [...this.documents.values()]
-      .some((existing) => existing.email === document.email);
-    if (this.documents.has(document._id) || duplicateEmail) {
-      throw Object.assign(new Error("Duplicate key"), { code: 11000 });
-    }
-    this.documents.set(document._id, { ...document });
+    if (this.documents.has(document._id)) throw Object.assign(new Error("Duplicate ID"), { code: 11000 });
+    this.assertUnique(document);
+    this.documents.set(document._id, structuredClone(document));
+    return { insertedId: document._id };
   }
 
-  async findOneAndUpdate(filter, update) {
-    const document = this.documents.get(filter._id);
-    if (!document || document.version !== filter.version) return null;
-    const updated = {
-      ...document,
-      ...update.$set,
-      version: document.version + update.$inc.version
-    };
-    this.documents.set(filter._id, updated);
-    return updated;
+  async replaceOne(filter, replacement) {
+    const existing = [...this.documents.values()].find((document) => matches(document, filter));
+    if (!existing) return { matchedCount: 0 };
+    this.assertUnique(replacement, existing._id);
+    this.documents.set(existing._id, structuredClone(replacement));
+    return { matchedCount: 1 };
   }
 
   async updateOne(filter, update, { upsert = false } = {}) {
-    let document = this.documents.get(filter._id);
-    if (!document && upsert) {
-      document = { _id: filter._id, ...update.$setOnInsert };
+    const existing = [...this.documents.values()].find((document) => matches(document, filter));
+    if (!existing) {
+      if (!upsert) return { matchedCount: 0 };
+      const document = { _id: filter._id, ...(update.$setOnInsert || {}) };
+      Object.assign(document, update.$set || {});
+      this.documents.set(document._id, document);
+      return { matchedCount: 0, upsertedCount: 1 };
     }
-    if (!document) return { matchedCount: 0 };
-    if (update.$inc) {
-      for (const [field, value] of Object.entries(update.$inc)) {
-        document[field] = (document[field] || 0) + value;
+    if (update.$set) Object.assign(existing, structuredClone(update.$set));
+    if (update.$pull) {
+      for (const [field, value] of Object.entries(update.$pull)) {
+        existing[field] = (existing[field] || []).filter((item) => item !== value);
       }
     }
-    if (update.$set) Object.assign(document, update.$set);
-    this.documents.set(filter._id, document);
+    this.documents.set(existing._id, existing);
     return { matchedCount: 1 };
   }
 }
 
 function createMemoryClient() {
-  const collections = new Map();
-  const client = {
-    collection(name) {
-      if (!collections.has(name)) collections.set(name, new MemoryCollection());
-      return collections.get(name);
+  const databases = new Map();
+  return {
+    db(name) {
+      if (!databases.has(name)) databases.set(name, new Map());
+      const collections = databases.get(name);
+      return {
+        collection(collectionName) {
+          if (!collections.has(collectionName)) {
+            collections.set(collectionName, new MemoryCollection(collectionName));
+          }
+          return collections.get(collectionName);
+        },
+        async command() { return { ok: 1 }; }
+      };
+    },
+    startSession() {
+      return {
+        async withTransaction(operation) {
+          const snapshot = new Map([...databases].map(([name, collections]) => [
+            name,
+            new Map([...collections].map(([collectionName, collection]) => [
+              collectionName,
+              new Map([...collection.documents].map(([id, document]) => [id, structuredClone(document)]))
+            ]))
+          ]));
+          try {
+            return await operation(this);
+          } catch (error) {
+            for (const [name, collections] of snapshot) {
+              const current = databases.get(name);
+              for (const [collectionName, documents] of collections) {
+                current.get(collectionName).documents = documents;
+              }
+            }
+            throw error;
+          }
+        },
+        async endSession() {}
+      };
     }
   };
-  client.db = (name) => ({
-    collection(collectionName) {
-      const key = `${name}.${collectionName}`;
-      if (!collections.has(key)) collections.set(key, new MemoryCollection());
-      return collections.get(key);
-    },
-    async command() {
-      return { ok: 1 };
-    }
-  });
-  client.startSession = () => ({
-    async withTransaction(operation) {
-      const snapshots = new Map([...collections].map(([name, collection]) => [
-        name,
-        new Map([...collection.documents].map(([id, document]) => [id, { ...document }]))
-      ]));
-      try {
-        return await operation(this);
-      } catch (error) {
-        for (const [name, documents] of snapshots) {
-          collections.get(name).documents = documents;
-        }
-        throw error;
-      }
-    },
-    async endSession() {}
-  });
-  return client;
 }
 
-test("Mongo store seeds demo fixtures idempotently and lists them with public IDs", async () => {
-  const client = createMemoryClient();
-  const storeOptions = {
-    databaseNames: ["campus_a", "campus_b", "campus_c"],
-    localDatabaseName: "campus_a",
-    seedDemoData: true
-  };
-  const store = await createStore(client, storeOptions);
+const siteIds = ["campus-a", "campus-b", "campus-c"];
 
-  const students = await store.getRecords("students");
+function storeFor(client, siteId, seedDemoData = false) {
+  return createStore(client, {
+    localDatabaseName: `db_${siteId}`,
+    siteId,
+    siteName: siteId,
+    siteIds,
+    seedDemoData
+  });
+}
+
+test("campus store seeds local fixtures and enqueues replication events idempotently", async () => {
+  const client = createMemoryClient();
+  const first = await storeFor(client, "campus-a", true);
+  const students = await first.getRecords("students");
   assert.equal(students.length, 6);
   assert.equal(students[0].id, "STU-24001");
   assert.equal(Object.hasOwn(students[0], "_id"), false);
-  assert.equal(await store.countRecords("students"), 6);
-  assert.equal((await store.getDatabaseStatus()).synchronized, true);
+  assert.equal(Object.hasOwn(students[0], "_versionVector"), false);
+  assert.equal(await first.countRecords("students"), 6);
+  assert.equal((await first.listPendingEvents(200)).length, 18);
 
-  const campusBStore = await createStore(client, { ...storeOptions, localDatabaseName: "campus_b" });
-  assert.deepEqual(await campusBStore.getRecords("students"), students);
+  await storeFor(client, "campus-a", true);
+  assert.equal((await first.getRecords("students")).length, 6);
+  assert.equal((await first.listPendingEvents(200)).length, 18);
+  const campusB = await storeFor(client, "campus-b");
+  assert.equal((await campusB.getRecords("students")).length, 0);
 });
 
-test("Mongo store applies an atomic version update and rejects a stale version", async () => {
+test("local commits queue durable events, apply idempotently, and clear after acknowledgement", async () => {
   const client = createMemoryClient();
-  const databaseNames = ["campus_a", "campus_b", "campus_c"];
-  const store = await createStore(client, {
-    databaseNames,
-    localDatabaseName: "campus_a",
-    seedDemoData: true
-  });
-  const before = (await store.getRecords("students")).find((record) => record.id === "STU-24001");
+  const source = await storeFor(client, "campus-a");
+  const target = await storeFor(client, "campus-b");
+  const created = await source.applyRecord("students", {
+    id: "STU-1",
+    name: "Student One",
+    email: "student.one@example.edu",
+    campus: "Campus A"
+  }, null);
+  assert.equal(created.ok, true);
+  assert.equal(created.replicationStatus, "pending");
+  assert.equal(await target.getRecord("students", "STU-1"), null);
 
-  const accepted = await store.applyRecord("students", {
-    id: before.id,
-    name: "First update"
-  }, before.version);
-  const conflict = await store.applyRecord("students", {
-    id: before.id,
-    name: "Stale update"
-  }, before.version);
+  const [event] = await source.listPendingEvents();
+  assert.equal(event.eventId, created.eventId);
+  assert.deepEqual(event.pendingTargets, ["campus-b", "campus-c"]);
+  const delivered = await target.applyReplicatedEvent(event);
+  const retry = await target.applyReplicatedEvent(event);
+  assert.equal(delivered.duplicate, false);
+  assert.equal(retry.duplicate, true);
+  assert.equal((await target.getRecord("students", "STU-1")).name, "Student One");
 
-  assert.equal(accepted.ok, true);
-  assert.equal(accepted.record.version, before.version + 1);
-  assert.equal(conflict.status, 409);
-  assert.equal(conflict.currentVersion, before.version + 1);
-  assert.equal((await store.getRecord("students", before.id)).name, "First update");
-  for (const localDatabaseName of databaseNames) {
-    const campusStore = await createStore(client, { databaseNames, localDatabaseName });
-    assert.equal((await campusStore.getRecord("students", before.id)).name, "First update");
-    assert.equal((await campusStore.getDatabaseStatus()).synchronized, true);
-  }
+  assert.equal((await source.acknowledgeDelivery(event.eventId, "campus-b")).ok, true);
+  assert.equal((await source.getReplicationStatus()).pendingByCampus["campus-b"], 0);
+  assert.equal((await source.getReplicationStatus()).pendingByCampus["campus-c"], 1);
 });
 
-test("Mongo store rejects duplicate creates and ignores protected client fields", async () => {
-  const store = await createStore(createMemoryClient(), {
-    databaseNames: ["campus_a", "campus_b", "campus_c"],
-    localDatabaseName: "campus_a",
-    seedDemoData: true
-  });
-  const duplicate = await store.applyRecord("students", {
-    id: "STU-24001",
-    name: "Duplicate"
+test("concurrent campus updates merge independent fields and resolve same-field ties deterministically", async () => {
+  const client = createMemoryClient();
+  const campusA = await storeFor(client, "campus-a");
+  const campusB = await storeFor(client, "campus-b");
+  const created = await campusA.applyRecord("students", {
+    id: "STU-CONCURRENT",
+    name: "Original Name",
+    email: "concurrent@example.edu",
+    program: "Initial Program",
+    campus: "Campus A"
   }, null);
-  const record = await store.applyRecord("courses", {
+  const [creationEvent] = await campusA.listPendingEvents();
+  await campusB.applyReplicatedEvent(creationEvent);
+  await campusA.acknowledgeDelivery(creationEvent.eventId, "campus-b");
+
+  const [recordA, recordB] = await Promise.all([
+    campusA.getRecord("students", created.record.id),
+    campusB.getRecord("students", created.record.id)
+  ]);
+  const updateA = await campusA.applyRecord("students", { id: recordA.id, name: "Updated Name" }, recordA.version);
+  const updateB = await campusB.applyRecord("students", { id: recordB.id, program: "Updated Program" }, recordB.version);
+  const eventA = (await campusA.listPendingEvents()).find((event) => event.record.name === "Updated Name");
+  const eventB = (await campusB.listPendingEvents()).find((event) => event.record.program === "Updated Program");
+  await campusA.applyReplicatedEvent(eventB);
+  await campusB.applyReplicatedEvent(eventA);
+
+  let finalA = await campusA.getRecord("students", recordA.id);
+  let finalB = await campusB.getRecord("students", recordA.id);
+  assert.equal(finalA.name, "Updated Name");
+  assert.equal(finalA.program, "Updated Program");
+  assert.deepEqual(finalA, finalB);
+  assert.equal(finalA.version, 3);
+
+  const [currentA, currentB] = await Promise.all([
+    campusA.getRecord("students", recordA.id),
+    campusB.getRecord("students", recordB.id)
+  ]);
+  await campusA.applyRecord("students", { id: currentA.id, name: "Campus A value" }, currentA.version);
+  await campusB.applyRecord("students", { id: currentB.id, name: "Campus B value" }, currentB.version);
+  const [sameFieldA, sameFieldB] = await Promise.all([
+    campusA.listPendingEvents(10),
+    campusB.listPendingEvents(10)
+  ]);
+  const latestA = sameFieldA.find((event) => event.record.name === "Campus A value");
+  const latestB = sameFieldB.find((event) => event.record.name === "Campus B value");
+  await campusA.applyReplicatedEvent(latestB);
+  await campusB.applyReplicatedEvent(latestA);
+  finalA = await campusA.getRecord("students", recordA.id);
+  finalB = await campusB.getRecord("students", recordA.id);
+  assert.equal(finalA.name, "Campus B value");
+  assert.deepEqual(finalA, finalB);
+});
+
+test("local optimistic versions reject stale writes and missing records", async () => {
+  const store = await storeFor(createMemoryClient(), "campus-a");
+  const created = await store.applyRecord("courses", {
     id: "CSC999",
     name: "Safe fields",
     department: "Computing",
@@ -184,64 +256,37 @@ test("Mongo store rejects duplicate creates and ignores protected client fields"
     version: 99,
     updatedAt: "client-controlled"
   }, null);
+  await store.applyRecord("courses", { id: "CSC999", name: "Current" }, created.record.version);
+  const stale = await store.applyRecord("courses", { id: "CSC999", name: "Stale" }, created.record.version);
+  const missing = await store.applyRecord("courses", { id: "missing", name: "Unknown" }, 1);
 
-  assert.equal(duplicate.status, 409);
-  assert.equal(record.record.version, 1);
-  assert.notEqual(record.record.updatedAt, "client-controlled");
-  assert.equal((await store.getRecord("courses", "CSC999")).version, 1);
+  assert.equal(created.record.version, 1);
+  assert.notEqual(created.record.updatedAt, "client-controlled");
+  assert.equal(stale.status, 409);
+  assert.equal(missing.status, 404);
 });
 
-test("Mongo store returns not-found for an update to a missing record", async () => {
-  const store = await createStore(createMemoryClient(), {
-    databaseNames: ["campus_a", "campus_b", "campus_c"],
-    localDatabaseName: "campus_a"
-  });
-  const result = await store.applyRecord("students", { id: "missing", name: "Unknown" }, 1);
-  assert.equal(result.status, 404);
-});
-
-test("Mongo store reports a mismatch between campus synchronization sequences", async () => {
+test("replication rejects conflicting unique email values without acknowledging the event", async () => {
   const client = createMemoryClient();
-  const databaseNames = ["campus_a", "campus_b", "campus_c"];
-  const store = await createStore(client, {
-    databaseNames,
-    localDatabaseName: "campus_a"
-  });
-  await client.db("campus_b").collection("_campus_sync").updateOne(
-    { _id: "global" },
-    { $inc: { sequence: 1 } }
-  );
-
-  const status = await store.getDatabaseStatus();
-  assert.equal(status.online, true);
-  assert.equal(status.synchronized, false);
-  assert.equal(status.sequence, null);
-});
-
-test("Mongo store rolls back earlier database writes when a campus copy rejects a duplicate", async () => {
-  const client = createMemoryClient();
-  const databaseNames = ["campus_a", "campus_b", "campus_c"];
-  const store = await createStore(client, {
-    databaseNames,
-    localDatabaseName: "campus_a"
-  });
-  await client.db("campus_c").collection("students").insertOne({
-    _id: "existing",
-    id: "existing",
-    email: "already-used@university.edu",
-    version: 1
-  });
-
-  const result = await store.applyRecord("students", {
-    id: "new-student",
-    name: "New Student",
-    email: "already-used@university.edu"
+  const source = await storeFor(client, "campus-a");
+  const target = await storeFor(client, "campus-b");
+  await target.applyRecord("students", {
+    id: "STU-EXISTING",
+    name: "Existing Student",
+    email: "shared@example.edu",
+    campus: "Campus B"
   }, null);
+  const incoming = await source.applyRecord("students", {
+    id: "STU-DUPLICATE-EMAIL",
+    name: "Conflicting Student",
+    email: "shared@example.edu",
+    campus: "Campus A"
+  }, null);
+  const [event] = await source.listPendingEvents();
 
+  const result = await target.applyReplicatedEvent(event);
   assert.equal(result.status, 409);
-  for (const databaseName of databaseNames) {
-    const campusStore = await createStore(client, { databaseNames, localDatabaseName: databaseName });
-    assert.equal(await campusStore.getRecord("students", "new-student"), null);
-    assert.equal((await campusStore.getDatabaseStatus()).sequence, 0);
-  }
+  assert.equal(await target.getRecord("students", "STU-DUPLICATE-EMAIL"), null);
+  assert.equal((await source.listPendingEvents()).length, 1);
+  assert.equal(incoming.ok, true);
 });

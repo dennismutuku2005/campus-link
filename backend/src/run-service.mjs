@@ -28,9 +28,16 @@ const defaultCampusNodes = Object.entries(campusPorts)
 process.env.ROLE = service.role;
 process.env.SITE_NAME = service.site;
 process.env.PORT = process.env[service.portVariable] || service.port;
-process.env.MONGO_DB_NAME = databaseNames[serviceName === "middleware" ? "campus-a" : serviceName];
+if (service.role === "campus") {
+  process.env.SITE_ID = serviceName;
+  process.env.MONGO_DB_NAME = databaseNames[serviceName];
+  process.env.SEED_DEMO_DATA = serviceName === "campus-a" && process.env.SEED_DEMO_DATA === "true"
+    ? "true"
+    : "false";
+}
 if (serviceName === "middleware") {
   process.env.CAMPUS_NODES = process.env.CAMPUS_NODES || defaultCampusNodes;
+  process.env.MONGO_DB_MIDDLEWARE = process.env.MONGO_DB_MIDDLEWARE || "campuslink_middleware";
 }
 
 await import("./server.mjs");

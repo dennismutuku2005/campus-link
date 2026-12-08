@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { seedData, resourceFields, resources } from "./seed.mjs";
 
-const syncCollectionName = "_campus_sync";
-const syncStateId = "global";
+const outboxName = "_replication_outbox";
+const inboxName = "_replication_inbox";
 const transactionOptions = {
   readConcern: { level: "snapshot" },
   writeConcern: { w: "majority", j: true, wtimeoutMS: 5000 },
@@ -12,7 +13,7 @@ class RecordVersionConflict extends Error {}
 
 function serialize(document) {
   if (!document) return null;
-  const { _id, ...record } = document;
+  const { _id, _fieldStamps, _versionVector, _lamport, _recordStamp, ...record } = document;
   return { ...record, id: record.id || String(_id) };
 }
 
@@ -22,6 +23,38 @@ function allowedFields(resource, input) {
       .filter((field) => Object.hasOwn(input, field))
       .map((field) => [field, input[field]])
   );
+}
+
+function compareStamp(first, second) {
+  if (!first) return second ? -1 : 0;
+  if (!second) return 1;
+  if (first.clock !== second.clock) return first.clock - second.clock;
+  return first.siteId.localeCompare(second.siteId);
+}
+
+function validStamp(stamp, siteIds) {
+  return Boolean(stamp && Number.isSafeInteger(stamp.clock) &&
+    stamp.clock > 0 && siteIds.includes(stamp.siteId));
+}
+
+function normalizeVersionVector(value, siteIds) {
+  return Object.fromEntries(siteIds.map((siteId) => [
+    siteId,
+    Number.isSafeInteger(value?.[siteId]) && value[siteId] > 0 ? value[siteId] : 0
+  ]));
+}
+
+function storedVersionVector(record, siteIds) {
+  if (record?._versionVector) return normalizeVersionVector(record._versionVector, siteIds);
+  const vector = normalizeVersionVector(null, siteIds);
+  if (record && Number.isSafeInteger(record.version) && record.version > 0) {
+    vector[siteIds[0]] = record.version;
+  }
+  return vector;
+}
+
+function recordVersion(vector) {
+  return Object.values(vector).reduce((total, value) => total + value, 0);
 }
 
 async function withTransaction(client, operation) {
@@ -39,37 +72,32 @@ async function withTransaction(client, operation) {
 }
 
 export async function createStore(client, {
-  databaseNames,
   localDatabaseName,
+  siteId,
+  siteName,
+  siteIds = ["campus-a", "campus-b", "campus-c"],
   seedDemoData = false
 } = {}) {
-  const configuredDatabaseNames = databaseNames || [];
-  const uniqueDatabaseNames = [...new Set(configuredDatabaseNames)];
-  if (uniqueDatabaseNames.length < 2 || uniqueDatabaseNames.length !== configuredDatabaseNames.length) {
-    throw new Error("Configure at least two unique campus database names.");
-  }
-  if (!uniqueDatabaseNames.includes(localDatabaseName)) {
-    throw new Error("The local campus database must be in the configured campus database list.");
-  }
+  if (!localDatabaseName) throw new Error("A local campus database name is required.");
+  if (!siteId || !siteIds.includes(siteId)) throw new Error("A configured campus site ID is required.");
   if (typeof client.startSession !== "function") {
     throw new Error("A MongoDB client with transaction support is required.");
   }
 
-  const databases = Object.fromEntries(uniqueDatabaseNames.map((name) => [
-    name,
-    client.db(name, {
-      readConcern: { level: "majority" },
-      writeConcern: { w: "majority", j: true, wtimeoutMS: 5000 }
-    })
+  const database = client.db(localDatabaseName, {
+    readConcern: { level: "majority" },
+    writeConcern: { w: "majority", j: true, wtimeoutMS: 5000 }
+  });
+  const collections = Object.fromEntries(resources.map((resource) => [
+    resource,
+    database.collection(resource)
   ]));
-  const localDatabase = databases[localDatabaseName];
-  const collections = Object.fromEntries(Object.entries(databases).map(([name, database]) => [
-    name,
-    Object.fromEntries(resources.map((resource) => [resource, database.collection(resource)]))
-  ]));
+  const outbox = database.collection(outboxName);
+  const inbox = database.collection(inboxName);
+  const peerSiteIds = siteIds.filter((candidate) => candidate !== siteId);
 
-  await Promise.all(uniqueDatabaseNames.flatMap((name) => resources.map(async (resource) => {
-    const collection = collections[name][resource];
+  await Promise.all(resources.map(async (resource) => {
+    const collection = collections[resource];
     await collection.createIndex({ campus: 1 }, { name: "campus_lookup" });
     if (resource === "students" || resource === "lecturers") {
       await collection.createIndex({ email: 1 }, {
@@ -78,73 +106,19 @@ export async function createStore(client, {
         name: "email_unique"
       });
     }
-  })));
-  await Promise.all(uniqueDatabaseNames.map((name) =>
-    databases[name].collection(syncCollectionName).createIndex(
-      { sequence: 1 },
-      { name: "sync_sequence" }
-    )
-  ));
-
-  await withTransaction(client, async (session) => {
-    for (const name of uniqueDatabaseNames) {
-      await databases[name].collection(syncCollectionName).updateOne(
-        { _id: syncStateId },
-        { $setOnInsert: { sequence: 0, updatedAt: new Date().toISOString() } },
-        { upsert: true, session }
-      );
-    }
+  }));
+  await outbox.createIndex({ pendingTargets: 1, createdAt: 1 }, { name: "pending_replication" });
+  await outbox.createIndex({ completedAt: 1 }, {
+    expireAfterSeconds: 30 * 24 * 60 * 60,
+    name: "completed_outbox_retention"
+  });
+  await inbox.createIndex({ receivedAt: 1 }, {
+    expireAfterSeconds: 90 * 24 * 60 * 60,
+    name: "inbox_deduplication_retention"
   });
 
-  async function advanceSyncSequence(session) {
-    const updatedAt = new Date().toISOString();
-    for (const name of uniqueDatabaseNames) {
-      await databases[name].collection(syncCollectionName).updateOne(
-        { _id: syncStateId },
-        { $inc: { sequence: 1 }, $set: { updatedAt } },
-        { session }
-      );
-    }
-  }
-
-  if (seedDemoData) {
-    await withTransaction(client, async (session) => {
-      const upsertCounts = [];
-      const seededAt = new Date().toISOString();
-      for (const name of uniqueDatabaseNames) {
-        let inserted = 0;
-        for (const resource of resources) {
-          const result = await collections[name][resource].bulkWrite(
-            seedData[resource].map((record) => ({
-              updateOne: {
-                filter: { _id: record.id },
-                update: {
-                  $setOnInsert: {
-                    _id: record.id,
-                    ...record,
-                    version: 1,
-                    updatedAt: seededAt
-                  }
-                },
-                upsert: true
-              }
-            })),
-            { ordered: true, session }
-          );
-          inserted += result.upsertedCount;
-        }
-        upsertCounts.push(inserted);
-      }
-
-      if (!upsertCounts.every((count) => count === upsertCounts[0])) {
-        throw new Error("Demo fixtures differ between campus databases; refusing to hide the data mismatch.");
-      }
-      if (upsertCounts[0] > 0) await advanceSyncSequence(session);
-    });
-  }
-
   async function getRecords(resource) {
-    const collection = collections[localDatabaseName][resource];
+    const collection = collections[resource];
     if (!collection) return null;
     const documents = await collection.find({}, {
       readConcern: { level: "majority" }
@@ -153,7 +127,7 @@ export async function createStore(client, {
   }
 
   async function getRecord(resource, id) {
-    const collection = collections[localDatabaseName][resource];
+    const collection = collections[resource];
     if (!collection) return null;
     return serialize(await collection.findOne(
       { _id: id },
@@ -162,13 +136,13 @@ export async function createStore(client, {
   }
 
   async function countRecords(resource) {
-    const collection = collections[localDatabaseName][resource];
+    const collection = collections[resource];
     if (!collection) return null;
     return collection.countDocuments({}, { readConcern: { level: "majority" } });
   }
 
   async function applyRecord(resource, input, expectedVersion) {
-    if (!collections[localDatabaseName][resource] || !input ||
+    if (!collections[resource] || !input ||
         typeof input.id !== "string" || !input.id.trim() || input.id.trim().length > 100) {
       return { ok: false, status: 400, error: "A valid resource and record ID are required." };
     }
@@ -178,44 +152,76 @@ export async function createStore(client, {
     if (Object.keys(fields).length === 0) {
       return { ok: false, status: 400, error: "At least one valid record field is required." };
     }
-
     if (expectedVersion !== null && (!Number.isInteger(expectedVersion) || expectedVersion < 1)) {
       return { ok: false, status: 400, error: "A valid expected record version is required." };
     }
 
-    const record = {
-      _id: id,
-      id,
-      ...fields,
-      version: expectedVersion === null ? 1 : expectedVersion + 1,
-      updatedAt: new Date().toISOString()
-    };
-
+    const eventId = randomUUID();
+    const updatedAt = new Date().toISOString();
     try {
-      const committedRecord = await withTransaction(client, async (session) => {
-        let localResult;
-        for (const name of uniqueDatabaseNames) {
-          if (expectedVersion === null) {
-            await collections[name][resource].insertOne(record, { session });
-            if (name === localDatabaseName) localResult = record;
-          } else {
-            const updated = await collections[name][resource].findOneAndUpdate(
-              { _id: id, version: expectedVersion },
-              { $set: { ...fields, updatedAt: record.updatedAt }, $inc: { version: 1 } },
-              { returnDocument: "after", includeResultMetadata: false, session }
-            );
-            if (!updated) throw new RecordVersionConflict("Campus record copies do not share the expected version.");
-            if (name === localDatabaseName) localResult = updated;
-          }
+      const committed = await withTransaction(client, async (session) => {
+        const collection = collections[resource];
+        const existing = await collection.findOne({ _id: id }, { session });
+        if (expectedVersion === null && existing) {
+          throw Object.assign(new Error("Duplicate record ID."), { code: 11000 });
         }
-        await advanceSyncSequence(session);
-        return localResult;
+        if (expectedVersion !== null && !existing) {
+          throw Object.assign(new Error("Record not found."), { code: "RECORD_NOT_FOUND" });
+        }
+        if (expectedVersion !== null && existing.version !== expectedVersion) {
+          throw new RecordVersionConflict("Record version changed on this campus.");
+        }
+
+        const versionVector = storedVersionVector(existing, siteIds);
+        versionVector[siteId] += 1;
+        const clock = (existing?._lamport || 0) + 1;
+        const stamp = { clock, siteId };
+        const fieldStamps = { ...(existing?._fieldStamps || {}) };
+        for (const field of Object.keys(fields)) fieldStamps[field] = stamp;
+        const record = {
+          ...(existing || {}),
+          _id: id,
+          id,
+          ...fields,
+          version: recordVersion(versionVector),
+          updatedAt,
+          _versionVector: versionVector,
+          _fieldStamps: fieldStamps,
+          _lamport: clock,
+          _recordStamp: stamp
+        };
+        const eventRecord = { ...record };
+        if (existing) {
+          const result = await collection.replaceOne(
+            { _id: id, version: expectedVersion },
+            record,
+            { session }
+          );
+          if (result.matchedCount !== 1) {
+            throw new RecordVersionConflict("Record version changed on this campus.");
+          }
+        } else {
+          await collection.insertOne(record, { session });
+        }
+
+        await outbox.insertOne({
+          _id: eventId,
+          eventId,
+          sourceSite: siteId,
+          resource,
+          recordId: id,
+          record: eventRecord,
+          pendingTargets: peerSiteIds,
+          createdAt: updatedAt
+        }, { session });
+        return record;
       });
 
       return {
         ok: true,
-        record: serialize(committedRecord),
-        replicatedTo: uniqueDatabaseNames
+        record: serialize(committed),
+        eventId,
+        replicationStatus: peerSiteIds.length ? "pending" : "complete"
       };
     } catch (error) {
       if (error instanceof RecordVersionConflict) {
@@ -224,9 +230,12 @@ export async function createStore(client, {
         return {
           ok: false,
           status: 409,
-          error: "The record is stale or campus databases are not synchronized. Refresh and check database sync status.",
+          error: "This campus has a newer record version. Refresh before retrying.",
           currentVersion: current.version
         };
+      }
+      if (error.code === "RECORD_NOT_FOUND") {
+        return { ok: false, status: 404, error: "Record not found." };
       }
       if (error.code === 11000) {
         return { ok: false, status: 409, error: "A record with this ID or unique field already exists." };
@@ -235,39 +244,148 @@ export async function createStore(client, {
     }
   }
 
-  async function getDatabaseStatus() {
-    const status = await Promise.all(uniqueDatabaseNames.map(async (name) => {
-      try {
-        await databases[name].command({ ping: 1 });
-        const checkpoint = await databases[name].collection(syncCollectionName).findOne(
-          { _id: syncStateId },
-          { readConcern: { level: "majority" } }
+  async function listPendingEvents(limit = 50) {
+    const safeLimit = Number.isInteger(limit) ? Math.min(Math.max(limit, 1), 200) : 50;
+    return outbox.find({ pendingTargets: { $ne: [] } })
+      .sort({ createdAt: 1 })
+      .limit(safeLimit)
+      .toArray();
+  }
+
+  async function acknowledgeDelivery(eventId, targetSite) {
+    if (!peerSiteIds.includes(targetSite)) {
+      return { ok: false, status: 400, error: "Unknown replication destination." };
+    }
+    const result = await outbox.updateOne(
+      { _id: eventId, pendingTargets: targetSite },
+      { $pull: { pendingTargets: targetSite } }
+    );
+    if (result.matchedCount === 1) {
+      const event = await outbox.findOne({ _id: eventId });
+      if (event?.pendingTargets.length === 0) {
+        await outbox.updateOne(
+          { _id: eventId },
+          { $set: { completedAt: new Date() } }
         );
-        return {
-          name,
-          online: true,
-          sequence: Number.isInteger(checkpoint?.sequence) ? checkpoint.sequence : null
-        };
-      } catch {
-        return { name, online: false, sequence: null };
       }
-    }));
-    const online = status.every((database) => database.online);
-    const sequences = status.map((database) => database.sequence);
-    const synchronized = online && sequences.every(Number.isInteger) &&
-      sequences.every((sequence) => sequence === sequences[0]);
+      return { ok: true };
+    }
+    const existing = await outbox.findOne({ _id: eventId });
+    return existing ? { ok: true } : { ok: false, status: 404, error: "Replication event not found." };
+  }
+
+  async function applyReplicatedEvent(event) {
+    if (!event || typeof event.eventId !== "string" || event.eventId.length > 100 ||
+        !siteIds.includes(event.sourceSite) || event.sourceSite === siteId ||
+        !resources.includes(event.resource) || !event.record ||
+        typeof event.record.id !== "string" || event.record.id !== event.recordId) {
+      return { ok: false, status: 400, error: "Invalid replication event." };
+    }
+
+    const resource = event.resource;
+    const id = event.recordId;
+    const incoming = event.record;
+    const vectorIsValid = siteIds.every((knownSite) =>
+      Number.isSafeInteger(incoming._versionVector?.[knownSite]) &&
+      incoming._versionVector[knownSite] >= 0
+    );
+    const stampsAreValid = incoming._fieldStamps &&
+      typeof incoming._fieldStamps === "object" &&
+      Object.values(incoming._fieldStamps).every((stamp) => validStamp(stamp, siteIds));
+    if (!vectorIsValid || incoming._versionVector[event.sourceSite] < 1 ||
+        recordVersion(incoming._versionVector) !== incoming.version ||
+        !Number.isSafeInteger(incoming._lamport) || incoming._lamport < 1 ||
+        !validStamp(incoming._recordStamp, siteIds) || !stampsAreValid) {
+      return { ok: false, status: 400, error: "Invalid replication metadata." };
+    }
+    const incomingVector = normalizeVersionVector(incoming._versionVector, siteIds);
+    const incomingStamps = incoming._fieldStamps && typeof incoming._fieldStamps === "object"
+      ? incoming._fieldStamps
+      : {};
+    const incomingFields = allowedFields(resource, incoming);
+    try {
+      const outcome = await withTransaction(client, async (session) => {
+        if (await inbox.findOne({ _id: event.eventId }, { session })) return "duplicate";
+        const collection = collections[resource];
+        const current = await collection.findOne({ _id: id }, { session });
+        const versionVector = storedVersionVector(current, siteIds);
+        for (const knownSite of siteIds) {
+          versionVector[knownSite] = Math.max(versionVector[knownSite], incomingVector[knownSite]);
+        }
+        const fieldStamps = { ...(current?._fieldStamps || {}) };
+        const merged = {
+          ...(current || {}),
+          _id: id,
+          id,
+          _versionVector: versionVector,
+          version: recordVersion(versionVector),
+          _lamport: Math.max(current?._lamport || 0, incoming._lamport || 0)
+        };
+        for (const [field, value] of Object.entries(incomingFields)) {
+          const candidateStamp = incomingStamps[field];
+          const currentStamp = fieldStamps[field];
+          if (!current || compareStamp(candidateStamp, currentStamp) > 0) {
+            merged[field] = value;
+            if (candidateStamp) fieldStamps[field] = candidateStamp;
+          }
+        }
+        merged._fieldStamps = fieldStamps;
+        const incomingRecordStamp = incoming._recordStamp;
+        if (!current || compareStamp(incomingRecordStamp, current._recordStamp) > 0) {
+          merged.updatedAt = incoming.updatedAt;
+          merged._recordStamp = incomingRecordStamp;
+        }
+
+        if (current) await collection.replaceOne({ _id: id }, merged, { session });
+        else await collection.insertOne(merged, { session });
+        await inbox.insertOne({
+          _id: event.eventId,
+          sourceSite: event.sourceSite,
+          receivedAt: new Date()
+        }, { session });
+        return "applied";
+      });
+      return { ok: true, duplicate: outcome === "duplicate" };
+    } catch (error) {
+      if (error.code === 11000) {
+        const duplicate = await inbox.findOne({ _id: event.eventId });
+        if (duplicate) return { ok: true, duplicate: true };
+        return {
+          ok: false,
+          status: 409,
+          error: "Replication could not apply the record because a unique field conflicts."
+        };
+      }
+      throw error;
+    }
+  }
+
+  async function getReplicationStatus() {
+    const [pendingEvents, ...peerCounts] = await Promise.all([
+      outbox.countDocuments({ pendingTargets: { $ne: [] } }),
+      ...peerSiteIds.map((peer) => outbox.countDocuments({ pendingTargets: peer }))
+    ]);
+    const byCampus = Object.fromEntries(peerSiteIds.map((peer, index) => [peer, peerCounts[index]]));
     return {
-      online,
-      synchronized,
-      sequence: synchronized ? sequences[0] : null,
-      databases: status
+      pendingEvents,
+      pendingByCampus: byCampus,
+      sampledAt: new Date().toISOString()
     };
+  }
+
+  async function getDatabaseStatus() {
+    try {
+      await database.command({ ping: 1 });
+      return { name: localDatabaseName, online: true };
+    } catch {
+      return { name: localDatabaseName, online: false };
+    }
   }
 
   async function getReplicaStatus() {
     const sampledAt = new Date().toISOString();
     try {
-      const status = await localDatabase.admin().command({ replSetGetStatus: 1 });
+      const status = await database.admin().command({ replSetGetStatus: 1 });
       const members = status.members || [];
       const primary = members.find((member) => member.state === 1);
       const voters = members.filter((member) => member.votes !== 0);
@@ -303,7 +421,7 @@ export async function createStore(client, {
       };
     } catch {
       try {
-        const hello = await localDatabase.admin().command({ hello: 1 });
+        const hello = await database.admin().command({ hello: 1 });
         const hosts = hello.hosts || hello.passives || [];
         return {
           available: true,
@@ -339,13 +457,30 @@ export async function createStore(client, {
     }
   }
 
+  if (seedDemoData) {
+    for (const resource of resources) {
+      for (const record of seedData[resource]) {
+        const result = await applyRecord(resource, record, null);
+        if (!result.ok && result.status !== 409) {
+          throw new Error(`Could not seed ${resource} fixture ${record.id}: ${result.error}`);
+        }
+      }
+    }
+  }
+
   return {
     getRecords,
     getRecord,
     countRecords,
     applyRecord,
+    listPendingEvents,
+    acknowledgeDelivery,
+    applyReplicatedEvent,
+    getReplicationStatus,
     getDatabaseStatus,
     getReplicaStatus,
-    localDatabaseName
+    localDatabaseName,
+    siteId,
+    siteName
   };
 }

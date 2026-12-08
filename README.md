@@ -1,252 +1,179 @@
-# CampusLink Student Information System
+# CampusLink
 
-CampusLink is a multi-campus student information system with separate backend processes for Campus A, Campus B, Campus C, and the middleware gateway. Each campus backend runs on its own port and reads from its own MongoDB Atlas database. A majority-acknowledged MongoDB transaction writes each change to all three campus databases as one atomic operation.
+CampusLink is a multi-campus student information system with a Next.js interface, three independently running campus APIs, and a middleware coordinator. Each campus API writes to its own MongoDB Atlas database. Middleware asynchronously replicates committed changes between campus APIs using durable outboxes, retryable HTTP messages, and idempotent inboxes.
 
-The project runs directly with Node.js. **Docker is not required.**
-
-The full project report is [docs/PRD.md](./docs/PRD.md); the timed talk and demo sequence are in [docs/PRESENTATION.md](./docs/PRESENTATION.md).
-
-## What the system includes
-
-- A responsive Next.js dashboard for students, courses, lecturers, and examination results.
-- Configured administrator, registrar, and examinations-officer accounts.
-- Three independently running campus APIs and a separate middleware service.
-- Three logical MongoDB databases in the same MongoDB Atlas cluster:
-  - `campuslink_campus_a`
-  - `campuslink_campus_b`
-  - `campuslink_campus_c`
-- Transactional cross-database writes with a shared sync sequence and version-checked updates.
-- Health reporting for each API and each campus database.
-- Routing to the remaining healthy campus APIs when one campus API process is stopped.
+The application runs directly with Node.js. **Docker is not required.** The product brief and design report are in [docs/PRD.md](./docs/PRD.md), with a timed presentation outline in [docs/PRESENTATION.md](./docs/PRESENTATION.md).
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  Browser[Browser] -->|port 3000| UI[Next.js frontend]
-  UI -->|same-origin proxy| Gateway[Middleware :8080]
-  Gateway -->|health-aware HTTP| APIA[Campus A API :5001]
-  Gateway -->|health-aware HTTP| APIB[Campus B API :5002]
-  Gateway -->|health-aware HTTP| APIC[Campus C API :5003]
+  Staff[Authorized staff] -->|browser :3000| UI[Next.js frontend]
+  UI -->|same-origin HTTP/JSON| M[Middleware :8080]
+  M -->|health-aware HTTP/JSON| A[Campus A API :5001]
+  M -->|health-aware HTTP/JSON| B[Campus B API :5002]
+  M -->|health-aware HTTP/JSON| C[Campus C API :5003]
 
-  APIA -->|reads local database; transaction writes all three| Atlas[(One MongoDB Atlas cluster)]
-  APIB -->|reads local database; transaction writes all three| Atlas
-  APIC -->|reads local database; transaction writes all three| Atlas
-  Gateway -->|health and replica-set telemetry| Atlas
+  A -->|local transaction + outbox| DBA[(campuslink_campus_a)]
+  B -->|local transaction + outbox| DBB[(campuslink_campus_b)]
+  C -->|local transaction + outbox| DBC[(campuslink_campus_c)]
+  M -->|node health and coordinator state| DBM[(campuslink_middleware)]
+  M -.->|poll outbox; retry events| A
+  M -.->|replicate; acknowledge| B
+  M -.->|replicate; acknowledge| C
 
-  subgraph AtlasDatabases[Separate logical databases in the same cluster]
-    DBA[(campuslink_campus_a)]
-    DBB[(campuslink_campus_b)]
-    DBC[(campuslink_campus_c)]
+  subgraph Atlas[One MongoDB Atlas cluster]
+    DBA
+    DBB
+    DBC
+    DBM
   end
-  Atlas --- DBA
-  Atlas --- DBB
-  Atlas --- DBC
 ```
 
-| Process | Default port | Purpose |
-|---|---:|---|
-| Next.js frontend | `3000` | Dashboard and browser UI |
-| Middleware | `8080` | Sign-in, authorization, health checks, and campus API routing |
-| Campus A API | `5001` | Reads Campus A's database; participates in cross-database transactions |
-| Campus B API | `5002` | Reads Campus B's database; participates in cross-database transactions |
-| Campus C API | `5003` | Reads Campus C's database; participates in cross-database transactions |
+| Process | Default port | Database | Responsibility |
+|---|---:|---|---|
+| Next.js frontend | `3000` | None | Browser UI; no direct database access |
+| Middleware | `8080` | `campuslink_middleware` | Sessions, role checks, routing, health monitoring, and replication coordination |
+| Campus A API | `5001` | `campuslink_campus_a` | Local academic reads/writes, durable outbox, replicated-event inbox |
+| Campus B API | `5002` | `campuslink_campus_b` | Local academic reads/writes, durable outbox, replicated-event inbox |
+| Campus C API | `5003` | `campuslink_campus_c` | Local academic reads/writes, durable outbox, replicated-event inbox |
 
-These are separate running processes, configured through one maintainable backend codebase. Each API has a separate local port and database identity. Atlas's own replica set is a separate layer from the three logical campus databases.
+These are separate processes and logical databases within **one Atlas cluster**, not three independent Atlas clusters. The local ports demonstrate process separation; real campus sites need separately hosted services and secure network routes.
 
-### How campus database synchronization works
+## How asynchronous replication works
 
-Each campus database contains a copy of the four academic collections. A create or update runs in one MongoDB multi-document transaction that:
+1. Middleware authenticates the user, checks their role, and forwards a write to one healthy campus API.
+2. The campus API writes the record and a replication event to its own database in one majority-acknowledged MongoDB transaction. It returns success after this **local commit**; remote campuses do not block the response.
+3. Middleware polls each campus outbox. It forwards pending events to the other campus APIs over authenticated HTTP/JSON.
+4. Each destination applies an event and records its event ID in a local inbox transaction. Repeated delivery is safe: an already-applied event is acknowledged without applying it again.
+5. After a successful destination response, middleware acknowledges that destination in the source outbox. Failed deliveries remain queued and are retried.
 
-1. Inserts or updates the record in all three campus databases.
-2. Uses the expected record version to reject stale writes.
-3. Increments the `_campus_sync` sequence in all three databases.
-4. Commits with majority write concern.
+Each event carries a record snapshot, a per-campus version vector, and per-field logical timestamps. This allows different-field updates made concurrently at two campuses to merge. If the same field changes concurrently with equal logical time, the campus ID provides a deterministic tie-break. Local optimistic version checks reject stale edits on the campus receiving the request. This is **eventual consistency**, not a cross-campus atomic transaction; the dashboard shows pending event counts.
 
-The dashboard and `/health` endpoint compare database reachability and sync sequences. A missing database or mismatched sequence is reported as degraded; the system does not report it as synchronized. Transactions span databases only within the same MongoDB deployment. Do not configure separate Atlas clusters for the three campus database names.
-
-**Availability trade-off:** campus API processes can fail independently and the other APIs can continue serving data. A cross-database write requires all three databases to be reachable and in sync. The service fails the transaction rather than acknowledge a partial update if any copy cannot be written.
+Student and lecturer email uniqueness is enforced within each campus database. Two disconnected campuses can temporarily accept the same email for different record IDs; the destination then rejects that event and keeps it pending for operator resolution. Review this limitation before using real records.
 
 ## Requirements
 
-- Node.js 22 or later.
-- npm.
-- One MongoDB Atlas cluster with replica-set and multi-document transaction support.
-- Atlas network access configured for the machine running the applications.
-- An Atlas database user with `readWrite` access to all three campus databases.
+- Node.js 22 or later and npm.
+- One MongoDB Atlas cluster that supports multi-document transactions.
+- An Atlas database user with `readWrite` access to all four logical databases.
+- Atlas network access configured for each machine that runs a service.
 
-## Configure MongoDB Atlas
+## Configure MongoDB Atlas and the application
 
-1. Create one Atlas cluster that supports MongoDB multi-document transactions.
-2. Create a database user with read/write privileges for `campuslink_campus_a`, `campuslink_campus_b`, and `campuslink_campus_c`. Use a separate application user, not an Atlas project-owner account.
-3. Add the public egress IP address of your development machine under **Network Access**. Avoid `0.0.0.0/0` except for a temporary, isolated test.
-4. Copy the Atlas Node.js connection string. Use the same `MONGO_URI` for each backend process.
-5. To display replica-set member details, grant an appropriate monitoring role for `replSetGetStatus` (commonly `clusterMonitor` on `admin`). This permission is optional; the dashboard must show unknown telemetry when it is unavailable.
+1. Create one Atlas cluster that supports transactions.
+2. Create an application database user with `readWrite` access to:
+   - `campuslink_campus_a`
+   - `campuslink_campus_b`
+   - `campuslink_campus_c`
+   - `campuslink_middleware`
+3. Add the public egress IP addresses of the machines running the services under Atlas **Network Access**. Avoid `0.0.0.0/0` except for temporary, isolated testing.
+4. Copy the example environment file:
 
-The three database names are logical databases inside one Atlas cluster. Atlas replicates cluster data at its database-member layer; CampusLink's multi-database transaction keeps the campus-level copies synchronized.
+   ```powershell
+   Copy-Item .env.example .env
+   ```
 
-After starting the services, open **Atlas → Data Explorer** and inspect the three campus database names and their `students`, `courses`, `lecturers`, `results`, and `_campus_sync` collections. The dashboard's **Campus database copies** panel shows whether each database is reachable and whether the committed sync sequences agree; it is not just a generic API health check.
+5. Set `MONGO_URI`, distinct database names, account emails/passwords, and unique secrets in `.env`. URL-encode special characters in the Atlas username and password. Keep `.env` private.
 
-## Configure the application
-
-Copy the example environment file at the repository root:
-
-```powershell
-Copy-Item .env.example .env
-```
-
-Set the values in `.env`:
-
-| Variable | Required | Description |
-|---|---:|---|
-| `MONGO_URI` | Yes | Atlas `mongodb+srv://` URI for the shared cluster |
-| `MONGO_DB_CAMPUS_A` | No | Campus A database name; defaults to `campuslink_campus_a` |
-| `MONGO_DB_CAMPUS_B` | No | Campus B database name; defaults to `campuslink_campus_b` |
-| `MONGO_DB_CAMPUS_C` | No | Campus C database name; defaults to `campuslink_campus_c` |
-| `SEED_DEMO_DATA` | No | Set `true` to insert fictional sample records into each campus DB |
-| `CAMPUS_NODES` | No | Middleware's comma-separated campus API URLs; local loopback ports are the default |
-| `SESSION_SECRET` | Yes | Random session-signing secret, at least 32 characters |
-| `INTERNAL_API_KEY` | Yes | Independent middleware-to-campus API key, at least 32 characters |
-| `SIS_ADMIN_EMAIL` | Yes | Administrator sign-in email |
-| `SIS_ADMIN_PASSWORD` | Yes | Administrator password, at least 12 characters |
-| `SIS_REGISTRAR_EMAIL` / `SIS_REGISTRAR_PASSWORD` | Optional | Enable a registrar account when a password is configured |
-| `SIS_EXAMS_EMAIL` / `SIS_EXAMS_PASSWORD` | Optional | Enable an examinations-officer account when a password is configured |
-| `COOKIE_SECURE` | No | Set `true` when the browser is served over HTTPS; local default is `false` |
-
-Generate a different secret for each secret value:
+Generate secret values with:
 
 ```powershell
 node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 ```
 
-Example Atlas URI format:
+| Variable | Purpose |
+|---|---|
+| `MONGO_URI` | Atlas `mongodb+srv://` URI shared by backend processes |
+| `MONGO_DB_CAMPUS_A/B/C` | Each campus API's local logical database |
+| `MONGO_DB_MIDDLEWARE` | Middleware coordinator and node-health database |
+| `SEED_DEMO_DATA` | Set `true` to seed fictional data on Campus A only; middleware replicates it |
+| `CAMPUS_NODES` | Optional comma-separated middleware target list; local ports are the default |
+| `SESSION_SECRET` | Session-signing secret, at least 32 characters |
+| `INTERNAL_API_KEY` | Middleware-to-campus bearer key, at least 32 characters |
+| `SIS_ADMIN_EMAIL/PASSWORD` | Administrator account |
+| `SIS_REGISTRAR_EMAIL/PASSWORD` | Optional registrar account |
+| `SIS_EXAMS_EMAIL/PASSWORD` | Optional examinations-officer account |
+| `COOKIE_SECURE` | Set `true` when the browser is served over HTTPS |
+| `REPLICATION_INTERVAL_MS` | Optional middleware polling interval; defaults to `1000` |
 
-```text
-mongodb+srv://<database-user>:<url-encoded-password>@<cluster-host>/?retryWrites=true&w=majority&authSource=admin
-```
+Atlas replica-set topology telemetry may require a monitoring role for `replSetGetStatus`. This permission is optional; the dashboard shows unknown telemetry when it is unavailable.
 
-URL-encode special characters in the database username and password. Keep `.env` private and never commit it. The example database names must be distinct. Set `SEED_DEMO_DATA=false` for an existing or production dataset. Seeding inserts fictional records only when their IDs are absent; it does not overwrite existing records.
+## Install and start
 
-## Install dependencies
-
-Run these commands once from the repository root:
+Install dependencies from the repository root:
 
 ```powershell
 npm --prefix backend install
 npm --prefix frontend install
 ```
 
-## Start the application
-
-Start each service in a separate terminal. Keep all four backend terminals and the frontend terminal running.
-
-**Terminal 1 — Campus A API**
+Run each command in its own terminal:
 
 ```powershell
 npm --prefix backend run start:campus-a
-```
-
-**Terminal 2 — Campus B API**
-
-```powershell
 npm --prefix backend run start:campus-b
-```
-
-**Terminal 3 — Campus C API**
-
-```powershell
 npm --prefix backend run start:campus-c
-```
-
-**Terminal 4 — Middleware**
-
-```powershell
 npm --prefix backend run start:middleware
-```
-
-**Terminal 5 — Frontend**
-
-```powershell
 npm --prefix frontend run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000). The middleware health report is at [http://localhost:8080/health](http://localhost:8080/health). The campus health endpoints are `http://localhost:5001/internal/health`, `http://localhost:5002/internal/health`, and `http://localhost:5003/internal/health`.
+Open [http://localhost:3000](http://localhost:3000). Middleware health is available at [http://localhost:8080/health](http://localhost:8080/health). The campus APIs expose internal health endpoints on ports `5001`, `5002`, and `5003`.
 
-The backend launch scripts load the repository-root `.env` file and assign each campus its own default port and database. To override ports, set `CAMPUS_A_PORT`, `CAMPUS_B_PORT`, `CAMPUS_C_PORT`, and/or `MIDDLEWARE_PORT`; the middleware's default campus API URLs follow the three campus port settings. Keep all ports distinct. If you change `MIDDLEWARE_PORT`, also set `BACKEND_URL` in the frontend terminal before starting Next.js, for example `$env:BACKEND_URL = "http://localhost:8081"`.
+The launch scripts load the repository-root `.env` file. Port overrides are `CAMPUS_A_PORT`, `CAMPUS_B_PORT`, `CAMPUS_C_PORT`, and `MIDDLEWARE_PORT`; keep all five ports distinct. If middleware uses a non-default port, set `BACKEND_URL` for the frontend before starting it.
 
-The default `CAMPUS_NODES` values use `127.0.0.1` for a single-machine demonstration. For a geographically distributed deployment, set `CAMPUS_NODES` to the reachable campus API hostnames. The Node.js API uses HTTP locally; put an HTTPS reverse proxy or equivalent TLS termination in front of remote APIs, restrict network access, and keep the internal bearer key private.
+For campuses on separate hosts, set `CAMPUS_NODES` to their reachable API URLs, for example:
 
-## Demonstrate API failover
+```text
+campus-a=https://campus-a.example.edu,campus-b=https://campus-b.example.edu,campus-c=https://campus-c.example.edu
+```
 
-1. Start all five processes and sign in to the dashboard.
-2. Confirm all campus APIs and all three campus databases appear healthy and synchronized.
-3. Stop the Campus B API by pressing **Ctrl+C** in its terminal.
-4. Refresh the dashboard or call `/health`; Campus B should show offline while A and C remain available.
-5. Create or update a test record. The middleware routes the request through an available API; the API transaction still writes all three Atlas databases.
-6. Restart Campus B with `npm --prefix backend run start:campus-b`. It reads its already-synchronized database copy when it returns.
-
-Stopping a campus API demonstrates application-process failover. It does not stop or simulate the failure of an Atlas database member. Demonstrate Atlas elections only through an Atlas-supported test environment and describe its tier and configuration accurately.
-
-## Data model and consistency
-
-| Resource | Collection | Campus database copies |
-|---|---|---|
-| Students | `students` | A, B, and C |
-| Courses | `courses` | A, B, and C |
-| Lecturers | `lecturers` | A, B, and C |
-| Examination results | `results` | A, B, and C |
-| Transaction checkpoint | `_campus_sync` | A, B, and C |
-
-Every academic record has an ID, version, and update timestamp. Student and lecturer email addresses are unique within each database. Writes check the current version and update every database in one transaction. If two users submit the same version, only one can commit; the other receives `409 Conflict`. Successful mutations return the list of campus database names included in the transaction.
-
-The `campus` field identifies the record's academic campus; it does not limit where the replicated copy is stored. The system currently has no campus-specific record visibility rules.
+Use TLS termination, private network access, and a secret manager for remote deployments. The internal bearer key must remain private.
 
 ## Accounts and access
 
-- Sign-in accounts are configured through environment variables and their passwords are hashed with Node.js `scrypt`.
-- Browser sessions use a signed, `HttpOnly`, `SameSite=Lax` cookie.
-- Administrator can write all resources.
-- Registrar can write students, courses, and lecturers.
-- Examinations officer can write exam results.
-- The middleware checks write permissions before forwarding a request. Campus APIs require the internal bearer key for data operations.
+- Administrator: may write all four resources.
+- Registrar: may write student, course, and lecturer records.
+- Examinations officer: may write examination results.
+- All authenticated roles can currently read all records.
 
-Accounts are environment-provisioned. Sessions are held in middleware memory, so restarting middleware signs users out. Campus/object-level authorization, user management, MFA/SSO, persistent sessions, audit history, and CSRF protections are not included. Do not use real student records until institutional privacy and access-control requirements are reviewed.
+Passwords are hashed with Node.js `scrypt`; browser sessions use a signed `HttpOnly`, `SameSite=Lax` cookie. Accounts are environment-provisioned and middleware sessions are held in memory. Campus-scoped read authorization, MFA/SSO, persistent sessions, audit history, and user administration are not implemented. Do not use real student records until institutional privacy and access-control requirements are reviewed.
 
-## API overview
+## Demonstrate outage recovery
 
-The browser uses the middleware API through the Next.js same-origin proxy.
+1. Start the five processes and sign in.
+2. Confirm all three campus APIs and the middleware database are online, and campus pending queues are empty.
+3. Stop one campus API with **Ctrl+C**. Middleware marks it offline and routes new requests through the remaining healthy APIs.
+4. Create or update a test record. The write commits to the responding campus database and is queued for the offline campus.
+5. Restart the stopped API. Middleware resumes delivery; the dashboard should show the pending queue clear after successful replication.
+6. Inspect each campus database in Atlas Data Explorer to compare the record copies and the `_replication_outbox` / `_replication_inbox` collections.
+
+The outbox and inbox are persistent in the campus databases. If a campus API is unavailable, middleware cannot poll that campus's outbox until its API returns. A middleware outage stops browser traffic and replication coordination, but it does not erase already committed campus outbox events.
+
+## API and verification
+
+The browser accesses middleware through the Next.js same-origin proxy:
 
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/auth/login` | Sign in |
 | `POST` | `/auth/logout` | Sign out |
-| `GET` | `/auth/me` | Read the current session |
-| `GET` | `/health` | Campus API, database sync, and Atlas status |
-| `GET` | `/api/summary` | Collection counts |
-| `GET` | `/api/students` | List students |
-| `GET` | `/api/courses` | List courses |
-| `GET` | `/api/lecturers` | List lecturers |
-| `GET` | `/api/results` | List results |
-| `POST` | `/api/{resource}` | Create a record |
-| `PUT` | `/api/{resource}/{id}` | Update a record with `expectedVersion` |
+| `GET` | `/auth/me` | Read current session |
+| `GET` | `/health` | Campus API, database, replication-queue, and Atlas telemetry |
+| `GET` | `/api/summary` | Resource counts from one healthy campus replica |
+| `GET` | `/api/{students\|courses\|lecturers\|results}` | List one resource |
+| `GET` | `/api/{resource}/{id}` | Read one record |
+| `POST` | `/api/{resource}` | Locally commit and queue a new record |
+| `PUT` | `/api/{resource}/{id}` | Locally commit and queue an update with `expectedVersion` |
 
-Expected errors include `400` invalid input, `401` unauthenticated, `403` insufficient role, `404` missing record, `409` stale version or duplicate ID/email, and `503` database or transaction unavailability.
-
-## Tests and verification
-
-Run backend tests:
+Run backend tests and the frontend production build:
 
 ```powershell
 npm --prefix backend test
-```
-
-Run a frontend production build:
-
-```powershell
 npm --prefix frontend run build
 ```
 
-The unit tests use an in-memory test double to exercise version conflicts, demo seeding, and copying writes to the three database views. The multi-process integration test requires a **disposable** Atlas cluster that supports transactions:
+The multi-process Atlas integration test is skipped unless `MONGO_TEST_URI` points to a **disposable** transaction-capable test cluster:
 
 ```powershell
 $env:MONGO_TEST_URI = "mongodb+srv://<test-user>:<encoded-password>@<test-cluster>/?retryWrites=true&w=majority"
@@ -254,33 +181,21 @@ $env:MONGO_TEST_DB_NAME = "campuslink_integration_test"
 npm --prefix backend test
 ```
 
-The integration test creates `<prefix>_campus_a`, `<prefix>_campus_b`, and `<prefix>_campus_c` databases and writes synthetic test records. Remove those test databases from Atlas after the test. Do not point the integration test at production data. Mocks and tests do not prove Atlas elections or performance.
+The integration test creates `<prefix>_campus_a`, `<prefix>_campus_b`, `<prefix>_campus_c`, and `<prefix>_middleware` with synthetic data. Remove these test databases after testing. Never run this test against production records.
 
-## Performance and operational evaluation
+Useful evaluation measures include request p50/p95/p99 latency, successful requests per second, campus API availability, pending replication events and time-to-clear, and recovery time after restarting a campus API. Record Atlas tier/region, dataset size, concurrency, test duration, timeouts, and failures; no benchmark figures are claimed until measured.
 
-Measure, rather than assume, the following:
-
-| Measure | How to obtain it |
-|---|---|
-| Request latency | Record request start and response time for reads and transactional writes at increasing concurrency |
-| Throughput | Count successful operations per second while recording `409` and `503` responses |
-| API availability | Compare health-check samples with healthy API count and uptime |
-| Database synchronization | Compare the three `_campus_sync.sequence` values and observe the dashboard status |
-| Failure recovery time | Stop one campus API and measure until requests succeed through another API |
-| Transaction latency | Measure from mutation request to majority-acknowledged commit response |
-
-Report Atlas tier, region, dataset size, number of concurrent clients, test duration, timeouts, and failed requests. No performance numbers are claimed until a benchmark is run.
-
-## Repository layout
+## Project files
 
 ```text
 backend/
   src/
     auth.mjs           Session authentication and role configuration
-    run-service.mjs    Separate campus and middleware launch profiles
-    seed.mjs           Fictional demo records and field allowlists
-    server.mjs         HTTP APIs, gateway routing, and health endpoints
-    store.mjs          Atlas databases, transactions, sync checkpoints
+    coordinator.mjs    Middleware health-state persistence and Atlas telemetry
+    run-service.mjs    Campus-specific ports, database names, and seed behavior
+    seed.mjs           Fictional records and field allowlists
+    server.mjs         Middleware, campus APIs, and replication worker
+    store.mjs          Local records, transactional outbox/inbox, and conflict merge
   test/
     auth.test.mjs
     distributed.test.mjs
@@ -288,16 +203,8 @@ backend/
 frontend/
   src/app/              Next.js dashboard and styles
 docs/
-  PRD.md                Project report and full system design
-  PRESENTATION.md       Timed presentation outline and demo checklist
+  PRD.md                Product brief and system design
+  PRESENTATION.md       Timed presentation and demo guide
 .env.example            Safe configuration template
-README.md               Setup, operation, and verification guide
+README.md               Setup and operator guide
 ```
-
-## Known limitations
-
-- All three campus databases must be reachable and synchronized for a cross-database write to commit. This is intentionally fail-closed to prevent partial updates.
-- All three databases live in one Atlas cluster; this is logical database separation, not three geographically independent clusters.
-- Atlas replica-set failover and CampusLink cross-database transactions are different mechanisms.
-- Automated backup, point-in-time recovery, restore drills, and production monitoring must be configured separately in Atlas.
-- Real deployment requires HTTPS, secure cookie settings, secrets management, database/network least privilege, rate limiting, audit logging, and campus-level authorization.

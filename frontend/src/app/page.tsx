@@ -82,13 +82,19 @@ const resourceConfig = {
 type Resource = keyof typeof resourceConfig;
 type RecordRow = Record<string, string | number> & { id: string; version: number };
 type User = { email: string; name: string; role: "admin" | "registrar" | "exams"; campus: string };
-type DatabaseStatus = {
+type DatabaseStatus = { name: string; online: boolean };
+type NodeStatus = {
+  name: string;
   online: boolean;
-  synchronized: boolean;
-  sequence: number | null;
-  databases: Array<{ name: string; online: boolean; sequence: number | null }>;
+  site?: string;
+  database?: string;
+  pendingEvents: number | null;
 };
-type NodeStatus = { name: string; online: boolean; site?: string; database?: string };
+type ReplicationStatus = {
+  state: "synchronized" | "replicating" | "degraded";
+  pendingEvents: number;
+  sampledAt: string;
+};
 type ReplicaStatus = {
   available: boolean;
   setName: string | null;
@@ -164,6 +170,7 @@ export default function Home() {
   });
   const [nodes, setNodes] = useState<NodeStatus[]>([]);
   const [databaseStatus, setDatabaseStatus] = useState<DatabaseStatus | null>(null);
+  const [replicationStatus, setReplicationStatus] = useState<ReplicationStatus | null>(null);
   const [replicaSet, setReplicaSet] = useState<ReplicaStatus | null>(null);
   const [counts, setCounts] = useState<Record<Resource, number>>({
     students: 0,
@@ -213,10 +220,12 @@ export default function Home() {
       const healthRequest = apiRequest<{
         nodes: NodeStatus[];
         databaseStatus: DatabaseStatus;
+        replicationStatus: ReplicationStatus;
         replicaSet: ReplicaStatus;
       }>("/health").then((health) => {
         setNodes(health.nodes || []);
         setDatabaseStatus(health.databaseStatus || null);
+        setReplicationStatus(health.replicationStatus || null);
         setReplicaSet(health.replicaSet || null);
         return health;
       });
@@ -273,6 +282,8 @@ export default function Home() {
       setUser(null);
       setRecords({ students: [], courses: [], lecturers: [], results: [] });
       setNodes([]);
+      setDatabaseStatus(null);
+      setReplicationStatus(null);
       setReplicaSet(null);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not sign out. Please try again.");
@@ -323,7 +334,7 @@ export default function Home() {
         }
       );
       setCreating(false);
-      setNotice(`${currentConfig.singular[0].toUpperCase()}${currentConfig.singular.slice(1)} ${editing ? "updated" : "created"} across all campus databases.`);
+      setNotice(`${currentConfig.singular[0].toUpperCase()}${currentConfig.singular.slice(1)} ${editing ? "saved" : "created"} on a campus node. Replication is continuing asynchronously.`);
       window.setTimeout(() => setNotice(""), 4500);
       await refresh();
     } catch (reason) {
@@ -475,7 +486,7 @@ export default function Home() {
             <article className="metric-card">
               <div className="metric-top"><span>Total {currentConfig.title.toLowerCase()}</span><span className="metric-icon purple"><CurrentIcon size={17} /></span></div>
               <strong>{counts[resource].toLocaleString()}</strong>
-              <small><span className="metric-dot" /> Distributed across all campuses</small>
+              <small><span className="metric-dot" /> Current campus replica view</small>
             </article>
             <article className="metric-card">
               <div className="metric-top"><span>Active campuses</span><span className="metric-icon mint"><MapPin size={17} /></span></div>
@@ -506,24 +517,35 @@ export default function Home() {
           <section className="database-sync-strip" aria-label="Campus database synchronization">
             <div className="replica-heading">
               <span className="replica-icon"><Activity size={15} /></span>
-              <div><strong>Campus database copies</strong><small>Separate Atlas databases synchronized in one transaction</small></div>
-              <span className={`replica-quorum ${databaseStatus?.synchronized ? "available" : ""}`}>
-                {databaseStatus?.synchronized
-                  ? `Synchronized · sequence ${databaseStatus.sequence}`
-                  : databaseStatus?.online ? "Sync mismatch" : "Database status unavailable"}
+              <div><strong>Campus replication</strong><small>Node-local writes with durable asynchronous delivery</small></div>
+              <span className={`replica-quorum ${replicationStatus?.state === "synchronized" ? "available" : ""}`}>
+                {replicationStatus?.state === "synchronized"
+                  ? "All campus queues clear"
+                  : replicationStatus?.state === "replicating"
+                    ? `${replicationStatus.pendingEvents} event${replicationStatus.pendingEvents === 1 ? "" : "s"} pending`
+                    : "Waiting for campus recovery"}
               </span>
             </div>
             <div className="replica-members">
-              {(databaseStatus?.databases || []).map((database) => (
-                <span className={`replica-member ${database.online ? "" : "offline"}`} key={database.name}>
+              {nodes.map((node) => (
+                <span className={`replica-member ${node.online ? "" : "offline"}`} key={node.name}>
                   <i />
-                  <strong>{database.name}</strong>
-                  <small>{database.online ? `sequence ${database.sequence ?? "unknown"}` : "unavailable"}</small>
+                  <strong>{node.site || node.name}</strong>
+                  <small>{node.database || "database unavailable"}</small>
+                  <small>{node.online
+                    ? `${node.pendingEvents ?? "?"} pending`
+                    : "offline · queued updates will retry"}</small>
                 </span>
               ))}
-              {(!databaseStatus?.databases || databaseStatus.databases.length === 0) && (
-                <span className="replica-empty">Each campus database must be reachable and report the same committed sequence.</span>
+              {nodes.length === 0 && (
+                <span className="replica-empty">Campus node and replication health is unavailable.</span>
               )}
+              <span className={`replica-member ${databaseStatus?.online ? "" : "offline"}`}>
+                <i />
+                <strong>Middleware</strong>
+                <small>{databaseStatus?.name || "database unavailable"}</small>
+                <small>{databaseStatus?.online ? "coordinator database online" : "coordinator unavailable"}</small>
+              </span>
             </div>
           </section>
 
@@ -616,7 +638,7 @@ export default function Home() {
               <div>
                 <span className="eyebrow">{editing ? "UPDATE RECORD" : "NEW RECORD"}</span>
                 <h2>{editing ? "Edit" : "Add"} {currentConfig.singular}</h2>
-                <p>{editing ? `Version ${editing.version}. The update will be checked against the latest record.` : "This record will be committed to all campus databases in one Atlas transaction."}</p>
+                <p>{editing ? `Local version ${editing.version}. The campus node will check it before committing.` : "A healthy campus node commits locally, then queues the change for asynchronous replication."}</p>
               </div>
               <button type="button" className="modal-close" onClick={() => setCreating(false)} aria-label="Close dialog"><X size={18} /></button>
             </div>

@@ -1,57 +1,72 @@
-# CampusLink Presentation Outline
+# CampusLink Presentation Guide
 
 **Target duration: 13 minutes**
 
-**Audience:** distributed-systems reviewers
-**Format:** short presentation plus live application demonstration
+**Format:** system-design presentation followed by a short live demonstration
 
-## Slide plan
+## Suggested timing
 
-| Slide | Time | Talking points |
+| Segment | Time | Key points |
 |---|---:|---|
-| 1. CampusLink overview | 1:00 | Three campuses, shared student information, separate campus API processes, and one Atlas cluster |
-| 2. Problem, users, and resources | 1:15 | Duplicate records, inconsistent updates, outage risk; administrator, registrar, examinations officer; students, courses, lecturers, results |
-| 3. Distributed requirements | 1:15 | Resource sharing, role security, concurrency safety, availability, reliability, synchronization visibility, and scalability goals |
-| 4. Architecture selection | 1:30 | Multi-tier client–server design; frontend `3000`, middleware `8080`, APIs `5001–5003`; why peer-to-peer was not selected |
-| 5. Data distribution | 1:30 | Three logical databases in the same Atlas cluster; each holds all four resource collections; Atlas member replication differs from application database synchronization |
-| 6. Communication and consistency | 1:45 | HTTP/JSON routing, MongoDB driver, one cross-database transaction, sync sequence, and version-based conflict response |
-| 7. Conflict demonstration | 1:30 | Two updates use the same record version; one commits, one receives `409`; show the resulting version and sync sequence |
-| 8. Fault-tolerance demonstration | 2:00 | Stop Campus B API; gateway routes through A/C; submit a change; restart B; explain that this is API failover, not an Atlas election |
-| 9. Security and evaluation | 1:45 | Login, roles, HttpOnly cookie, internal bearer key, TLS/secret requirements; response time, throughput, availability, sync state, recovery time |
-| 10. Limitations and conclusion | 0:30 | One Atlas cluster is not three geographic failure domains; backups and production authorization still require work |
+| Product and campus problem | 1:15 | Duplicate data, conflicting edits, slow sharing, and campus outages |
+| Users and requirements | 1:15 | Administrator, registrar, examinations officer; resource sharing, consistency, security, availability |
+| Architecture | 1:30 | Next.js `3000`, middleware `8080`, campus APIs `5001–5003`, separate logical Atlas databases |
+| Data and communication | 1:30 | Local writes, transactional outbox, authenticated HTTP/JSON, middleware retries, idempotent inbox |
+| Consistency and concurrent edits | 1:45 | Local expected-version checks; version vectors; field-level merge; deterministic same-field tie-break |
+| Fault-tolerance demonstration | 2:00 | Stop one campus API, queue updates, restart it, and show retry/recovery |
+| Security and performance evaluation | 1:30 | Authentication, role checks, internal key, TLS; latency, throughput, availability, queue drain time |
+| Limitations and close | 0:45 | Eventual consistency, global unique-email conflict, one Atlas cluster, local ports do not prove geographic redundancy |
 
-**Total: 13 minutes.**
+**Scheduled content: 11:30**, with transitions and the live demonstration bringing the talk to about 13 minutes.
 
-## Live demonstration checklist
+## Diagram to present
 
-Before the presentation:
+```mermaid
+flowchart LR
+  Staff[Staff] -->|browser :3000| UI[Next.js]
+  UI -->|HTTP/JSON| M[Middleware :8080]
+  M --> A[Campus A API :5001]
+  M --> B[Campus B API :5002]
+  M --> C[Campus C API :5003]
+  A -->|local write + outbox| DBA[(campuslink_campus_a)]
+  B -->|local write + outbox| DBB[(campuslink_campus_b)]
+  C -->|local write + outbox| DBC[(campuslink_campus_c)]
+  M --> DBM[(campuslink_middleware)]
+  M -.->|poll, retry, acknowledge| A
+  M -.->|deliver event| B
+  M -.->|deliver event| C
+```
 
-1. Configure `.env` with a disposable Atlas cluster that supports multi-document transactions.
-2. Ensure the three campus database names are unique and the Atlas user can read/write all three.
-3. Set `SEED_DEMO_DATA=true` only when using an empty demonstration database.
-4. Start each campus API, the middleware, and the frontend in separate terminals using the commands in the root README.
-5. Confirm the dashboard shows all campus APIs online, all three database sequences synchronized, and Atlas status separately.
-6. Prepare a non-production account for each role; do not show secrets in terminal output.
+All four named databases are logical databases in the same Atlas cluster. Atlas member replication is not the same as CampusLink's asynchronous campus-to-campus event replication.
 
-During the demonstration:
+## Prepare the demonstration
 
-1. Sign in and open the student directory.
-2. Edit one record and show its version increment plus synchronization across the three database views.
-3. Show the role restriction by attempting an operation unavailable to the selected role.
-4. Demonstrate a stale update with two requests based on the same record version; show one success and one `409 Conflict`. The backend integration test can be used if the UI workflow is not convenient.
-5. Stop the Campus B API with **Ctrl+C** in its terminal. Show its API status change while A and C remain online.
-6. Submit a test update through the dashboard and verify it appears in the Campus B database copy in Atlas Data Explorer.
-7. Restart Campus B and explain that its application process recovers using the already-synchronized database.
-8. State clearly that stopping an API process does not trigger or demonstrate Atlas replica-set election.
+1. Use a disposable Atlas cluster that supports MongoDB transactions.
+2. Configure `.env` from `.env.example`, with distinct database names and secure test credentials.
+3. Optionally set `SEED_DEMO_DATA=true`; only Campus A seeds fictional fixtures, and middleware replicates them.
+4. Start the Campus A, B, and C APIs, middleware, and frontend in separate terminals as shown in the root README.
+5. Confirm the dashboard shows all campus APIs online and all campus pending queues clear.
+6. Do not display database credentials, API keys, or real student information.
 
-## Key diagram to present
+## Demonstration sequence
 
-Use the final-system and fault-tolerance diagrams in [the project report](./PRD.md). Emphasize that the campus APIs do not call each other directly: middleware routes requests, and Atlas transactions coordinate the campus database copies within one cluster.
+1. Sign in with an administrator, registrar, or examinations-officer test account.
+2. Show the student, course, lecturer, and result directories.
+3. Create or edit a fictional record. Explain that success means a majority-acknowledged local commit plus a durable outbox event—not that all remote copies have already committed.
+4. Show the campus replication panel. Pending counts should clear after middleware delivers and acknowledges the event. In Atlas Data Explorer, compare the campus record copies and inspect the outbox/inbox collections.
+5. Explain the concurrent-edit strategy: stale writes at one node receive `409`; independent campus changes are merged by field; same-field concurrent changes use a stable campus-ID tie-break. Mention that human review is still appropriate for important conflicts.
+6. Stop Campus C's API with **Ctrl+C**. Show that it is offline while the other APIs remain available.
+7. Submit a test write through the dashboard. Show the source campus's pending count for the unavailable peer; remote delivery is expected to wait.
+8. Restart Campus C. Wait for the worker to retry, then show all campus queues clear and compare record copies.
+9. State that this demonstrates API-process failover and durable message recovery. It does not simulate a separate geographic database cluster or Atlas election.
 
 ## Questions to prepare for
 
-- **Why use three databases?** To give each campus API a local logical data view and demonstrate synchronization; they remain within one Atlas transaction boundary.
-- **What happens if two campuses update at once?** A version-conditional transaction allows one update and rejects the stale one with `409`.
-- **What if one API stops?** The middleware routes via another healthy API, which can still transact across all three databases.
-- **What if one campus database is unreachable?** The multi-database transaction fails closed; the service does not report partial success.
-- **Is this geographic failover?** No. Separate local ports demonstrate process separation. Real geographic deployment needs campus hosts, secure WAN endpoints, and separate regional failure testing.
+- **What happens when a campus goes offline?** Other healthy campus APIs continue to accept local writes. Events addressed to the offline campus remain in source outboxes and are retried.
+- **Can two campuses both accept an edit?** Yes during a partition. Vector clocks preserve both commits; independent fields merge, while a same-field tie uses a deterministic campus-ID rule.
+- **Does a successful response mean every campus has the update?** No. It confirms the local transaction and outbox event; the dashboard reports remote replication progress.
+- **What happens when email values conflict across campuses?** A destination's local unique index rejects the event and keeps it pending for operator resolution.
+- **Are the campus databases geographically independent?** No. They are separate logical databases in one Atlas cluster. Separate regional clusters and WAN deployment would be future work.
+- **How is Atlas replica-set failure handled?** Atlas manages member elections. The CampusLink dashboard displays that telemetry separately from application-level event queues.
+
+For the complete product behavior, data model, security boundaries, limitations, and evaluation approach, see [PRD.md](./PRD.md).

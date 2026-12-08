@@ -52,7 +52,7 @@ async function waitFor(getValue, predicate, processes) {
   throw new Error(`Timed out waiting for distributed servers. Last health: ${lastValue}\n${processes.map((child) => child.output).join("\n")}`);
 }
 
-test("gateway authenticates users and routes versioned writes across campus APIs", {
+test("middleware authenticates users and asynchronously replicates campus-local writes", {
   skip: !mongoUri && "Set MONGO_TEST_URI to run the Atlas integration test."
 }, async () => {
   const ports = await Promise.all([unusedPort(), unusedPort(), unusedPort(), unusedPort()]);
@@ -65,7 +65,7 @@ test("gateway authenticates users and routes versioned writes across campus APIs
     ROLE: "gateway",
     PORT: String(gatewayPort),
     MONGO_URI: mongoUri,
-    MONGO_DB_NAME: campusDatabases.a,
+    MONGO_DB_MIDDLEWARE: `${testDatabasePrefix}_middleware`,
     MONGO_DB_CAMPUS_A: campusDatabases.a,
     MONGO_DB_CAMPUS_B: campusDatabases.b,
     MONGO_DB_CAMPUS_C: campusDatabases.c,
@@ -155,9 +155,20 @@ test("gateway authenticates users and routes versioned writes across campus APIs
     assert.equal(createResponse.status, 201);
     const created = await createResponse.json();
     assert.equal(created.acknowledged, true);
-    assert.equal(created.writeConcern, "majority");
-    assert.deepEqual(created.replicatedTo.sort(), Object.values(campusDatabases).sort());
+    assert.equal(created.writeConcern, "majority-local");
     const original = created.record;
+    await waitFor(
+      async () => (await fetch(`${gatewayUrl}/health`)).json(),
+      (health) => health.replicationStatus?.pendingEvents === 0,
+      children
+    );
+    for (const port of nodePorts) {
+      const replicaResponse = await fetch(`http://127.0.0.1:${port}/internal/records/students/${original.id}`, {
+        headers: { authorization: `Bearer ${internalKey}` }
+      });
+      assert.equal(replicaResponse.status, 200);
+      assert.equal((await replicaResponse.json()).record.email, original.email);
+    }
 
     const initialResponse = await fetch(`${gatewayUrl}/api/students`, { headers });
     const initial = await initialResponse.json();
@@ -169,7 +180,12 @@ test("gateway authenticates users and routes versioned writes across campus APIs
       body: JSON.stringify({ name: "Version Two", expectedVersion: original.version })
     });
     assert.equal(firstWrite.status, 200);
-    assert.equal((await firstWrite.json()).writeConcern, "majority");
+    assert.equal((await firstWrite.json()).writeConcern, "majority-local");
+    await waitFor(
+      async () => (await fetch(`${gatewayUrl}/health`)).json(),
+      (health) => health.replicationStatus?.pendingEvents === 0,
+      children
+    );
 
     const concurrentWrites = await Promise.all(["Concurrent A", "Concurrent B"].map((name) =>
       fetch(`${gatewayUrl}/api/students/${original.id}`, {
@@ -178,7 +194,21 @@ test("gateway authenticates users and routes versioned writes across campus APIs
         body: JSON.stringify({ name, expectedVersion: 2 })
       })
     ));
-    assert.deepEqual(concurrentWrites.map((response) => response.status).sort(), [200, 409]);
+    assert.ok(concurrentWrites.every((response) => [200, 409].includes(response.status)));
+    assert.ok(concurrentWrites.some((response) => response.status === 200));
+    await waitFor(
+      async () => (await fetch(`${gatewayUrl}/health`)).json(),
+      (health) => health.replicationStatus?.pendingEvents === 0,
+      children
+    );
+    const convergedRecords = await Promise.all(nodePorts.map(async (port) => {
+      const response = await fetch(`http://127.0.0.1:${port}/internal/records/students/${original.id}`, {
+        headers: { authorization: `Bearer ${internalKey}` }
+      });
+      return (await response.json()).record;
+    }));
+    assert.deepEqual(convergedRecords[0], convergedRecords[1]);
+    assert.deepEqual(convergedRecords[1], convergedRecords[2]);
 
     children[2].kill();
     await new Promise((resolve) => children[2].once("exit", resolve));
@@ -196,23 +226,28 @@ test("gateway authenticates users and routes versioned writes across campus APIs
       body: JSON.stringify({ name: "Committed with two campuses", expectedVersion: latestBeforeOutageWrite.version })
     });
     assert.equal(degradedWrite.status, 200);
-    assert.equal((await degradedWrite.json()).writeConcern, "majority");
+    assert.equal((await degradedWrite.json()).writeConcern, "majority-local");
+    await waitFor(
+      async () => (await fetch(`${gatewayUrl}/health`)).json(),
+      (health) => health.replicationStatus?.pendingEvents > 0,
+      children.filter((_, index) => index !== 2)
+    );
 
     children[2] = startServer(nodeEnvironment[2]);
     await waitFor(
       async () => (await fetch(`${gatewayUrl}/health`)).json(),
-      (health) => health.nodes?.every((node) => node.online),
+      (health) => health.nodes?.every((node) => node.online) &&
+        health.replicationStatus?.pendingEvents === 0,
       children
     );
-    const recovered = await fetch(`${gatewayUrl}/api/students/${original.id}`, { headers });
-    assert.equal(recovered.status, 200);
-    const expected = (await recovered.json()).record;
-    const campusRead = await fetch(`http://127.0.0.1:${portC}/internal/records/students/${original.id}`, {
+    const campusRecords = await Promise.all(nodePorts.map(async (port) => {
+      const campusRead = await fetch(`http://127.0.0.1:${port}/internal/records/students/${original.id}`, {
       headers: { authorization: `Bearer ${internalKey}` }
-    });
-    const campusData = await campusRead.json();
-    assert.equal(campusData.record.version, expected.version);
-    assert.equal(campusData.record.name, expected.name);
+      });
+      return (await campusRead.json()).record;
+    }));
+    assert.deepEqual(campusRecords[0], campusRecords[1]);
+    assert.deepEqual(campusRecords[1], campusRecords[2]);
 
     const signOut = await fetch(`${gatewayUrl}/auth/logout`, { method: "POST", headers });
     assert.equal(signOut.status, 200);
