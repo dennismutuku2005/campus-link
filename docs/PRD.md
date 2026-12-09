@@ -36,7 +36,7 @@ Campus ownership is represented by each record's `campus` field. The current sys
 
 | ID | Requirement |
 |---|---|
-| F1 | Authenticate configured staff accounts and maintain a signed browser session. |
+| F1 | Authenticate environment-configured staff accounts or opt-in demo accounts and maintain a signed browser session. |
 | F2 | Enforce administrator, registrar, and examinations-officer write scopes in middleware. |
 | F3 | List, search, create, update, and soft-delete students, courses, lecturers, and examination results. |
 | F4 | Commit each write to the receiving campus's local database and durable outbox in one transaction. |
@@ -116,7 +116,7 @@ The middleware polls each configured campus outbox, forwards each pending event 
 | Outbox | Local to the originating campus database | A local write and its replication obligation commit atomically |
 | Inbox | Local to each destination campus database | Records already-applied event IDs for retry deduplication |
 | Middleware node status | `campuslink_middleware` | Persists the latest observed campus health |
-| Staff accounts | Middleware environment configuration | Environment-provisioned identities in this release |
+| Staff accounts | Middleware process configuration | Environment-provisioned identities; optional demo accounts are loaded at startup |
 
 Each campus database contains `students`, `courses`, `lecturers`, `results`, `_replication_outbox`, and `_replication_inbox`. The middleware database contains `_campus_node_status`. Student and lecturer email addresses have a unique index within each campus database. That unique index cannot enforce a global constraint while sites are disconnected.
 

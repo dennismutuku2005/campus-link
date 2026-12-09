@@ -47,6 +47,31 @@ test("authentication rejects short signing keys and weak configured passwords", 
   );
 });
 
+test("demo seeding provisions three logins per staff role only when enabled", async () => {
+  const auth = await createAuthenticator({
+    SESSION_SECRET: configuration.SESSION_SECRET,
+    SEED_DEMO_USERS: "true"
+  });
+  const demoUsers = [
+    ["admin1@campuslink.local", "AdminDemo01!", "admin"],
+    ["admin2@campuslink.local", "AdminDemo02!", "admin"],
+    ["admin3@campuslink.local", "AdminDemo03!", "admin"],
+    ["registrar1@campuslink.local", "RegistrarDemo01!", "registrar"],
+    ["registrar2@campuslink.local", "RegistrarDemo02!", "registrar"],
+    ["registrar3@campuslink.local", "RegistrarDemo03!", "registrar"],
+    ["exams1@campuslink.local", "ExamsDemo01!", "exams"],
+    ["exams2@campuslink.local", "ExamsDemo02!", "exams"],
+    ["exams3@campuslink.local", "ExamsDemo03!", "exams"]
+  ];
+
+  for (const [email, password, role] of demoUsers) {
+    assert.equal((await auth.authenticateCredentials(email, password)).role, role);
+  }
+
+  const authWithoutDemoUsers = await createAuthenticator(configuration);
+  assert.equal(await authWithoutDemoUsers.authenticateCredentials("admin1@campuslink.local", "AdminDemo01!"), null);
+});
+
 test("write permissions match each staff role across all academic resources", () => {
   const resources = ["students", "courses", "lecturers", "results"];
   const administrator = { role: "admin" };

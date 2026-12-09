@@ -2,10 +2,7 @@ export const seedData = {
   students: [
     { id: "STU-24001", name: "Amara Njoroge", email: "amara.njoroge@university.edu", program: "Computer Science", campus: "Campus A", year: 2 },
     { id: "STU-24002", name: "Brian Otieno", email: "brian.otieno@university.edu", program: "Information Systems", campus: "Campus B", year: 3 },
-    { id: "STU-24003", name: "Chao Mwangi", email: "chao.mwangi@university.edu", program: "Data Science", campus: "Campus C", year: 1 },
-    { id: "STU-24004", name: "Diana Wanjiku", email: "diana.wanjiku@university.edu", program: "Computer Science", campus: "Campus A", year: 4 },
-    { id: "STU-24005", name: "Ethan Kiptoo", email: "ethan.kiptoo@university.edu", program: "Business IT", campus: "Campus B", year: 2 },
-    { id: "STU-24006", name: "Farah Ali", email: "farah.ali@university.edu", program: "Data Science", campus: "Campus C", year: 3 }
+    { id: "STU-24003", name: "Chao Mwangi", email: "chao.mwangi@university.edu", program: "Data Science", campus: "Campus C", year: 1 }
   ],
   courses: [
     { id: "CSC301", name: "Distributed Systems", department: "Computing", credits: 3, campus: "Campus A" },
@@ -21,9 +18,7 @@ export const seedData = {
   results: [
     { id: "RES-001", studentId: "STU-24001", courseId: "CSC301", grade: "A", semester: "2026-S1", campus: "Campus A" },
     { id: "RES-002", studentId: "STU-24002", courseId: "CSC210", grade: "B+", semester: "2026-S1", campus: "Campus B" },
-    { id: "RES-003", studentId: "STU-24003", courseId: "STA220", grade: "A-", semester: "2026-S1", campus: "Campus C" },
-    { id: "RES-004", studentId: "STU-24004", courseId: "CSC301", grade: "B", semester: "2026-S1", campus: "Campus A" },
-    { id: "RES-005", studentId: "STU-24005", courseId: "BIT205", grade: "A", semester: "2026-S1", campus: "Campus B" }
+    { id: "RES-003", studentId: "STU-24003", courseId: "STA220", grade: "A-", semester: "2026-S1", campus: "Campus C" }
   ]
 };
 

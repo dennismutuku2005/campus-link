@@ -2,7 +2,7 @@
 
 CampusLink is a multi-campus student information system with a Next.js interface, three independently running campus APIs, and a middleware coordinator. Each campus API writes to its own MongoDB Atlas database. Middleware asynchronously replicates committed changes between campus APIs using durable outboxes, retryable HTTP messages, and idempotent inboxes.
 
-The application runs directly with Node.js. **Docker is not required.** The product brief and design report are in [docs/PRD.md](./docs/PRD.md), with a timed presentation outline in [docs/PRESENTATION.md](./docs/PRESENTATION.md).
+The product brief and design report are in [docs/PRD.md](./docs/PRD.md), with a timed presentation outline in [docs/PRESENTATION.md](./docs/PRESENTATION.md).
 
 ## Architecture
 
@@ -69,7 +69,7 @@ Records can also be soft-deleted with a version-checked `DELETE` request. The ca
    Copy-Item .env.example .env
    ```
 
-5. Set `MONGO_URI`, distinct database names, account emails/passwords, and unique secrets in `.env`. URL-encode special characters in the Atlas username and password. Keep `.env` private.
+5. Set `MONGO_URI` and unique secrets in `.env`. With the demo seed flags enabled, demo accounts are available without configuring staff account passwords. URL-encode special characters in the Atlas username and password. Keep `.env` private.
 
 Generate secret values with:
 
@@ -82,7 +82,8 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 | `MONGO_URI` | Atlas `mongodb+srv://` URI shared by backend processes |
 | `MONGO_DB_CAMPUS_A/B/C` | Each campus API's local logical database |
 | `MONGO_DB_MIDDLEWARE` | Middleware coordinator and node-health database |
-| `SEED_DEMO_DATA` | Set `true` to seed fictional data on Campus A only; middleware replicates it |
+| `SEED_DEMO_DATA` | Seeds three fictional students and related records on Campus A; middleware replicates them |
+| `SEED_DEMO_USERS` | Enables the nine development-only demo logins below |
 | `CAMPUS_NODES` | Optional comma-separated middleware target list; local ports are the default |
 | `SESSION_SECRET` | Session-signing secret, at least 32 characters |
 | `INTERNAL_API_KEY` | Middleware-to-campus bearer key, at least 32 characters |
@@ -93,6 +94,24 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 | `REPLICATION_INTERVAL_MS` | Optional middleware polling interval; defaults to `1000` |
 
 Atlas replica-set topology telemetry may require a monitoring role for `replSetGetStatus`. This permission is optional; the dashboard shows unknown telemetry when it is unavailable.
+
+### Development demo logins
+
+The `.env.example` enables both demo seed flags. Campus A inserts the three students and related sample academic records into Atlas on startup; middleware replicates them to the other campus databases. Seeding is insert-only: existing records are never overwritten or deleted. The middleware also provisions these demo accounts at startup:
+
+| Role | Email | Password |
+|---|---|---|
+| Administrator | `admin1@campuslink.local` | `AdminDemo01!` |
+| Administrator | `admin2@campuslink.local` | `AdminDemo02!` |
+| Administrator | `admin3@campuslink.local` | `AdminDemo03!` |
+| Registrar | `registrar1@campuslink.local` | `RegistrarDemo01!` |
+| Registrar | `registrar2@campuslink.local` | `RegistrarDemo02!` |
+| Registrar | `registrar3@campuslink.local` | `RegistrarDemo03!` |
+| Examinations officer | `exams1@campuslink.local` | `ExamsDemo01!` |
+| Examinations officer | `exams2@campuslink.local` | `ExamsDemo02!` |
+| Examinations officer | `exams3@campuslink.local` | `ExamsDemo03!` |
+
+These are public development credentials, not private or production accounts. Set `SEED_DEMO_DATA=false` and `SEED_DEMO_USERS=false` before using real university data, then configure staff accounts with unique passwords of at least 12 characters.
 
 ## Install and start
 

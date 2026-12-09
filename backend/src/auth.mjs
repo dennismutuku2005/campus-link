@@ -10,6 +10,17 @@ import { promisify } from "node:util";
 const scrypt = promisify(scryptCallback);
 const cookieName = "campuslink_session";
 const sessionLifetimeMs = 8 * 60 * 60 * 1000;
+const demoAccounts = [
+  { email: "admin1@campuslink.local", password: "AdminDemo01!", name: "Demo Administrator 1", role: "admin", campus: "All campuses" },
+  { email: "admin2@campuslink.local", password: "AdminDemo02!", name: "Demo Administrator 2", role: "admin", campus: "All campuses" },
+  { email: "admin3@campuslink.local", password: "AdminDemo03!", name: "Demo Administrator 3", role: "admin", campus: "All campuses" },
+  { email: "registrar1@campuslink.local", password: "RegistrarDemo01!", name: "Demo Registrar 1", role: "registrar", campus: "Campus A" },
+  { email: "registrar2@campuslink.local", password: "RegistrarDemo02!", name: "Demo Registrar 2", role: "registrar", campus: "Campus B" },
+  { email: "registrar3@campuslink.local", password: "RegistrarDemo03!", name: "Demo Registrar 3", role: "registrar", campus: "Campus C" },
+  { email: "exams1@campuslink.local", password: "ExamsDemo01!", name: "Demo Examinations Officer 1", role: "exams", campus: "All campuses" },
+  { email: "exams2@campuslink.local", password: "ExamsDemo02!", name: "Demo Examinations Officer 2", role: "exams", campus: "All campuses" },
+  { email: "exams3@campuslink.local", password: "ExamsDemo03!", name: "Demo Examinations Officer 3", role: "exams", campus: "All campuses" }
+];
 
 export function canWrite(user, resource) {
   if (!user) return false;
@@ -57,15 +68,22 @@ export async function createAuthenticator(environment) {
       campus: environment.SIS_EXAMS_CAMPUS || "All campuses"
     }
   ].filter((account) => account.email && account.password);
+  const accountsToProvision = environment.SEED_DEMO_USERS === "true"
+    ? [...configuredAccounts, ...demoAccounts]
+    : configuredAccounts;
 
-  if (!configuredAccounts.some((account) => account.role === "admin")) {
-    throw new Error("Configure SIS_ADMIN_EMAIL and SIS_ADMIN_PASSWORD before starting the middleware.");
+  if (!accountsToProvision.some((account) => account.role === "admin")) {
+    throw new Error("Configure an administrator account or enable SEED_DEMO_USERS.");
   }
-  if (configuredAccounts.some((account) => account.password.length < 12)) {
+  if (accountsToProvision.some((account) => account.password.length < 12)) {
     throw new Error("Configured account passwords must contain at least 12 characters.");
   }
+  const normalizedEmails = accountsToProvision.map((account) => account.email.trim().toLowerCase());
+  if (new Set(normalizedEmails).size !== normalizedEmails.length) {
+    throw new Error("Configured and demo account email addresses must be unique.");
+  }
 
-  const accounts = await Promise.all(configuredAccounts.map(async (account) => {
+  const accounts = await Promise.all(accountsToProvision.map(async (account) => {
     const salt = randomBytes(16);
     const passwordHash = await scrypt(account.password, salt, 64);
     return {

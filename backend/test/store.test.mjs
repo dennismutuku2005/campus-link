@@ -153,16 +153,16 @@ test("campus store seeds local fixtures and enqueues replication events idempote
   const client = createMemoryClient();
   const first = await storeFor(client, "campus-a", true);
   const students = await first.getRecords("students");
-  assert.equal(students.length, 6);
+  assert.equal(students.length, 3);
   assert.equal(students[0].id, "STU-24001");
   assert.equal(Object.hasOwn(students[0], "_id"), false);
   assert.equal(Object.hasOwn(students[0], "_versionVector"), false);
-  assert.equal(await first.countRecords("students"), 6);
-  assert.equal((await first.listPendingEvents(200)).length, 18);
+  assert.equal(await first.countRecords("students"), 3);
+  assert.equal((await first.listPendingEvents(200)).length, 13);
 
   await storeFor(client, "campus-a", true);
-  assert.equal((await first.getRecords("students")).length, 6);
-  assert.equal((await first.listPendingEvents(200)).length, 18);
+  assert.equal((await first.getRecords("students")).length, 3);
+  assert.equal((await first.listPendingEvents(200)).length, 13);
   const campusB = await storeFor(client, "campus-b");
   assert.equal((await campusB.getRecords("students")).length, 0);
 });
