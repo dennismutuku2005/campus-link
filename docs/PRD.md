@@ -8,7 +8,7 @@
 | Product | CampusLink Student Information System |
 | Document | Product brief, architecture, and verification plan |
 | Data platform | MongoDB Atlas |
-| Runtime model | Independent Node.js services; no Docker |
+| Runtime model | Independent JavaScript ES module services using Express.js; no Docker |
 | Consistency model | Node-local majority commit followed by asynchronous replication |
 
 ## Product intent
@@ -62,6 +62,8 @@ Response-time, throughput, uptime, and recovery targets are not claimed as achie
 ## Architecture and service boundaries
 
 CampusLink is a **multi-tier client–server system** with a middleware-coordinated replication layer. Browser clients never access MongoDB. Middleware owns browser authentication, authorization, routing, health monitoring, and the asynchronous replication loop. Campus APIs own their local academic data and the associated outbox/inbox.
+
+Backend services use Express.js routers with JSON request parsing, centralized error handling, authenticated gateway routes, and bearer-key-protected campus routes. Source modules use `.js` with Node.js ES modules.
 
 ```text
 PRESENTATION TIER
@@ -249,16 +251,21 @@ Recommended future work includes campus-scoped authorization, persistent identit
 ```text
 backend/
   src/
-    auth.mjs           Session authentication and role configuration
-    coordinator.mjs    Middleware health-state persistence and Atlas telemetry
-    run-service.mjs    Campus-specific ports, database names, and seed behavior
-    seed.mjs           Fictional records and field allowlists
-    server.mjs         Middleware, campus APIs, and replication worker
-    store.mjs          Local records, transactional outbox/inbox, and conflict merge
+    routes/
+      campus.js        Protected campus API endpoints
+      gateway.js       Authenticated staff API endpoints
+      helpers.js       Request validation, auth guards, and response helpers
+    auth.js            Session authentication and role configuration
+    coordinator.js     Middleware health-state persistence and Atlas telemetry
+    run-service.js     Campus-specific ports, database names, and seed behavior
+    seed.js            Fictional records and field allowlists
+    server.js          Express startup and replication worker
+    store.js           Local records, transactional outbox/inbox, and conflict merge
   test/
-    auth.test.mjs
-    distributed.test.mjs
-    store.test.mjs
+    auth.test.js
+    distributed.test.js
+    routes.test.js
+    store.test.js
 frontend/
   src/app/              Next.js dashboard and styles
 docs/

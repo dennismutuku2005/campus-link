@@ -21,7 +21,7 @@ import {
   Users,
   X
 } from "lucide-react";
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 const resourceConfig = {
   students: {
@@ -113,6 +113,45 @@ type ReplicaStatus = {
     lagMs: number | null;
   }>;
 };
+
+function ModalDialog({
+  children,
+  className,
+  labelledBy,
+  onClose
+}: {
+  children: ReactNode;
+  className: string;
+  labelledBy: string;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+    return () => {
+      if (dialog?.open) dialog.close();
+    };
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className={className}
+      aria-labelledby={labelledBy}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      {children}
+    </dialog>
+  );
+}
 const resourceKeys = Object.keys(resourceConfig) as Resource[];
 const campuses = ["Campus A", "Campus B", "Campus C"];
 
@@ -125,6 +164,9 @@ async function readResponse<T>(response: Response): Promise<T> {
   try {
     body = await response.json();
   } catch {
+    if (response.status >= 500) {
+      throw new Error("The backend is unavailable. Start the middleware and check MONGO_URI in the root .env file.");
+    }
     throw new Error("The server returned an unreadable response. Please try again.");
   }
   if (!response.ok) throw new Error(body.error || `Request failed (${response.status}).`);
@@ -187,6 +229,7 @@ export default function Home() {
   const [editing, setEditing] = useState<RecordRow | null>(null);
   const [creating, setCreating] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<RecordRow | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState("");
 
@@ -347,12 +390,6 @@ export default function Home() {
   }
 
   async function deleteRecord(record: RecordRow) {
-    const displayName = String(record.name || record.id);
-    const confirmed = window.confirm(
-      `Delete ${displayName}? It will be hidden from campus lists. A deletion marker will replicate to the other campuses and keep this record ID reserved.`
-    );
-    if (!confirmed) return;
-
     setDeletingId(record.id);
     setError("");
     try {
@@ -363,9 +400,17 @@ export default function Home() {
           body: JSON.stringify({ expectedVersion: record.version })
         }
       );
+      setDeleteTarget(null);
+      setRecords((current) => ({
+        ...current,
+        [resource]: current[resource].filter((item) => item.id !== record.id)
+      }));
+      setCounts((current) => ({
+        ...current,
+        [resource]: Math.max(0, current[resource] - 1)
+      }));
       setNotice(`${currentConfig.singular[0].toUpperCase()}${currentConfig.singular.slice(1)} deleted locally and queued for replication to other campuses.`);
       window.setTimeout(() => setNotice(""), 4500);
-      await refresh();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not delete this record.");
     } finally {
@@ -644,7 +689,7 @@ export default function Home() {
                             <button className="edit-button" onClick={() => openEdit(record)}>Edit</button>
                             <button
                               className="delete-button"
-                              onClick={() => void deleteRecord(record)}
+                              onClick={() => setDeleteTarget(record)}
                               disabled={deletingId === record.id}
                               aria-label={`Delete ${record.name || record.id}`}
                             >
@@ -676,12 +721,16 @@ export default function Home() {
       </section>
 
       {creating && (
-        <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setCreating(false); }}>
-          <form className="record-modal" onSubmit={saveRecord}>
+        <ModalDialog
+          className="record-modal"
+          labelledBy="record-dialog-title"
+          onClose={() => setCreating(false)}
+        >
+          <form onSubmit={saveRecord}>
             <div className="modal-heading">
               <div>
                 <span className="eyebrow">{editing ? "UPDATE RECORD" : "NEW RECORD"}</span>
-                <h2>{editing ? "Edit" : "Add"} {currentConfig.singular}</h2>
+                <h2 id="record-dialog-title">{editing ? "Edit" : "Add"} {currentConfig.singular}</h2>
                 <p>{editing ? `Local version ${editing.version}. The campus node will check it before committing.` : "A healthy campus node commits locally, then queues the change for asynchronous replication."}</p>
               </div>
               <button type="button" className="modal-close" onClick={() => setCreating(false)} aria-label="Close dialog"><X size={18} /></button>
@@ -717,7 +766,42 @@ export default function Home() {
               <button className="primary-button" disabled={busy}>{busy ? "Saving..." : editing ? "Save changes" : "Create record"}</button>
             </div>
           </form>
-        </div>
+        </ModalDialog>
+      )}
+
+      {deleteTarget && (
+        <ModalDialog
+          className="record-modal confirm-modal"
+          labelledBy="delete-dialog-title"
+          onClose={() => setDeleteTarget(null)}
+        >
+          <div className="modal-heading">
+            <div>
+              <span className="eyebrow">CONFIRM DELETION</span>
+              <h2 id="delete-dialog-title">Delete {currentConfig.singular}?</h2>
+              <p>
+                {String(deleteTarget.name || deleteTarget.id)} will be hidden from campus lists.
+                The deletion marker will replicate, and this record ID will remain reserved.
+              </p>
+            </div>
+            <button type="button" className="modal-close" onClick={() => setDeleteTarget(null)} aria-label="Close dialog">
+              <X size={18} />
+            </button>
+          </div>
+          <div className="modal-actions">
+            <button type="button" className="cancel-button" onClick={() => setDeleteTarget(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="danger-button"
+              onClick={() => void deleteRecord(deleteTarget)}
+              disabled={deletingId === deleteTarget.id}
+            >
+              {deletingId === deleteTarget.id ? "Deleting..." : "Delete record"}
+            </button>
+          </div>
+        </ModalDialog>
       )}
     </main>
   );

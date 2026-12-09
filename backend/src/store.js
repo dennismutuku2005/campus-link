@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { seedData, resourceFields, resources } from "./seed.mjs";
+import { seedData, resourceFields, resources } from "./seed.js";
 
 const outboxName = "_replication_outbox";
 const inboxName = "_replication_inbox";

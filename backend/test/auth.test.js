@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canWrite, createAuthenticator } from "../src/auth.mjs";
+import { canWrite, createAuthenticator } from "../src/auth.js";
 
 const configuration = {
   SESSION_SECRET: "auth-test-session-secret-with-more-than-thirty-two-characters",

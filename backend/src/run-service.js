@@ -40,4 +40,4 @@ if (serviceName === "middleware") {
   process.env.MONGO_DB_MIDDLEWARE = process.env.MONGO_DB_MIDDLEWARE || "campuslink_middleware";
 }
 
-await import("./server.mjs");
+await import("./server.js");

@@ -1,6 +1,6 @@
 # CampusLink
 
-CampusLink is a multi-campus student information system with a Next.js interface, three independently running campus APIs, and a middleware coordinator. Each campus API writes to its own MongoDB Atlas database. Middleware asynchronously replicates committed changes between campus APIs using durable outboxes, retryable HTTP messages, and idempotent inboxes.
+CampusLink is a multi-campus student information system with a Next.js interface, three independently running Express.js campus APIs, and an Express.js middleware coordinator. The backend is written in JavaScript using ES modules. Each campus API writes to its own MongoDB Atlas database. Middleware asynchronously replicates committed changes between campus APIs using durable outboxes, retryable HTTP messages, and idempotent inboxes.
 
 The product brief and design report are in [docs/PRD.md](./docs/PRD.md), with a timed presentation outline in [docs/PRESENTATION.md](./docs/PRESENTATION.md).
 
@@ -32,6 +32,8 @@ DATA PLATFORM
 | Campus C API | `5003` | `campuslink_campus_c` | Local academic reads/writes, durable outbox, replicated-event inbox |
 
 These are separate processes and logical databases within **one Atlas cluster**, not three independent Atlas clusters. The local ports demonstrate process separation; real campus sites need separately hosted services and secure network routes.
+
+The backend uses Express routers for the public gateway API and protected campus-internal API. Routers, request validation, data stores, and service startup are kept in separate JavaScript modules under `backend/src/`.
 
 ## How asynchronous replication works
 
@@ -205,16 +207,23 @@ Useful evaluation measures include request p50/p95/p99 latency, successful reque
 ```text
 backend/
   src/
-    auth.mjs           Session authentication and role configuration
-    coordinator.mjs    Middleware health-state persistence and Atlas telemetry
-    run-service.mjs    Campus-specific ports, database names, and seed behavior
-    seed.mjs           Fictional records and field allowlists
-    server.mjs         Middleware, campus APIs, and replication worker
-    store.mjs          Local records, transactional outbox/inbox, and conflict merge
+    routes/
+      campus.js        Protected campus API endpoints
+      gateway.js       Authenticated staff API endpoints
+      helpers.js       Request validation, auth guards, and response helpers
+    auth.js            Session authentication and role configuration
+    coordinator.js     Middleware health-state persistence and Atlas telemetry
+    run-service.js     Campus-specific ports, database names, and seed behavior
+    seed.js            Fictional records and field allowlists
+    server.js          Express startup, routing dependencies, and replication worker
+    store.js           Local records, transactional outbox/inbox, and conflict merge
   test/
-    auth.test.mjs
-    distributed.test.mjs
-    store.test.mjs
+    auth.test.js
+    distributed.test.js
+    routes.test.js
+    store.test.js
+  package.json         Express and MongoDB dependencies and service commands
+  package-lock.json    Locked backend dependencies
 frontend/
   src/app/              Next.js dashboard and styles
 docs/

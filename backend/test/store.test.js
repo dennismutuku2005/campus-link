@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createStore } from "../src/store.mjs";
+import { createStore } from "../src/store.js";
 
 function matches(document, filter) {
   return Object.entries(filter).every(([key, expected]) => {

@@ -24,7 +24,7 @@ async function unusedPort() {
 }
 
 function startServer(environment) {
-  const child = spawn(process.execPath, ["src/server.mjs"], {
+  const child = spawn(process.execPath, ["src/server.js"], {
     cwd: backendDirectory,
     env: { ...process.env, ...environment },
     stdio: ["ignore", "pipe", "pipe"]

@@ -105,14 +105,17 @@ tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:#fcfdfc}
 .alert>span{font-weight:700}.alert p{flex:1}.alert button{border:0;background:transparent;font-size:17px;color:inherit}
 .error-alert{background:#fff3f1;color:#a9473d;border:1px solid #f4d9d4}.success-alert{background:#edf8f1;color:#277650;border:1px solid #d5ecdd}
 .modal-error{font-size:10px}
-.modal-backdrop{position:fixed;inset:0;background:rgba(20,33,27,.36);display:grid;place-items:center;padding:20px;z-index:10}
-.record-modal{width:min(100%,470px);max-height:90vh;overflow:auto;background:#fff;border-radius:12px;padding:22px;box-shadow:0 20px 70px #14211e2b}
+.record-modal{position:fixed;inset:0;width:min(470px,calc(100% - 32px));max-height:min(90vh,780px);overflow:auto;margin:auto;border:0;border-radius:12px;padding:22px;background:#fff;color:var(--ink);box-shadow:0 20px 70px #14211e2b}
+.record-modal::backdrop{background:rgba(20,33,27,.48);backdrop-filter:blur(2px)}
+.confirm-modal{width:min(100%,430px)}
+.record-modal form{margin:0}
 .modal-heading{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:17px}.modal-heading h2{font:700 20px system-ui,sans-serif;letter-spacing:-.5px;margin:5px 0}.modal-heading p{font-size:10px;color:#85918a;max-width:370px;line-height:1.6}
 .modal-close{border:0;background:transparent;color:#8b9690;font-size:22px;line-height:1}
 .form-field{display:block;margin:11px 0}.form-field>span{display:block;color:#546159;font-size:10px;font-weight:600;margin-bottom:5px}.form-field>span small{color:#98a29d;font-weight:400}
 .form-field input,.form-field select{width:100%;height:36px;border:1px solid #e5ebe7;border-radius:6px;padding:0 10px;outline:0;color:#334039;font-size:11px;background:#fff}
 .form-field input:focus,.form-field select:focus{border-color:#60a888;box-shadow:0 0 0 3px #eaf5ef}
 .modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:20px}.cancel-button{border:1px solid #e6ece8;background:#fff;border-radius:7px;padding:9px 14px;color:#65736b;font-size:11px}
+.danger-button{border:0;border-radius:7px;background:#a9433b;color:#fff;padding:9px 14px;font-size:11px;font-weight:600}.danger-button:hover:not(:disabled){background:#91372f}.danger-button:disabled{opacity:.6;cursor:wait}
 .spinner{display:inline-block;width:12px;height:12px;border:2px solid #e3ebe5;border-top-color:#16825c;border-radius:50%;animation:spin .7s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
 .login-page{min-height:100vh;display:grid;grid-template-columns:1.07fr .93fr;background:#fff}
 .login-art{position:relative;overflow:hidden;min-height:100vh;background:#113c31;color:#fff;padding:34px 7%;display:flex;flex-direction:column}
